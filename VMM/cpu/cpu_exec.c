@@ -2160,6 +2160,7 @@ static void predecode_pair(uint32_t word, ir_insn_t *out, uint8_t wb_flag) {
     out->op = (uint16_t)(scale | (is_load ? 8U : 0U) | (is_signed ? 16U : 0U));
 }
 
+static bool predecode_unsupported(uint32_t word);
 static bool predecode_native(uint32_t word, ir_insn_t *out);
 
 CPU_ALWAYS_INLINE void predecode_mark(uint32_t *targets, uint32_t idx) {
@@ -2192,6 +2193,11 @@ static void predecode_insn(uint32_t word, ir_page_t *pg, uint32_t idx, uint32_t 
     uint32_t rm = (word >> 16) & 31U;
     uint32_t ra = (word >> 10) & 31U;
     bool sf = (word >> 31) != 0;
+
+    if (predecode_unsupported(word)) {
+        out->handler = op_undef;
+        return;
+    }
 
     switch (dec) {
     case A64_DEC_UNDEF:

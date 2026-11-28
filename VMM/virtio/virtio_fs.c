@@ -1426,9 +1426,20 @@ static uint32_t fs_handle_request(virtio_fs_t *fs, const virtio_iov_t *iov, size
         if (!node) {
             return fs_reply(iov, total_iov, in.unique, -LINUX_ENOENT, NULL, 0);
         }
-        int fd = fs_inode_fd(fs, node);
         char target[PATH_MAX];
-        ssize_t len = fd < 0 ? -1 : freadlink(fd, target, sizeof(target));
+        ssize_t len = -1;
+        if (__builtin_available(iOS 16.0, *)) {
+            int fd = fs_inode_fd(fs, node);
+            if (fd >= 0) {
+                len = freadlink(fd, target, sizeof(target));
+            }
+        } else {
+            const char *name;
+            int dirfd = fs_inode_at(fs, node, &name);
+            if (dirfd >= 0) {
+                len = readlinkat(dirfd, name, target, sizeof(target));
+            }
+        }
         if (len < 0) {
             return fs_reply(iov, total_iov, in.unique, -darwin_to_linux_errno(errno), NULL, 0);
         }
@@ -1493,7 +1504,19 @@ static uint32_t fs_handle_request(virtio_fs_t *fs, const virtio_iov_t *iov, size
             }
             close(fd);
         } else if (ftype == S_IFIFO) {
-            if (mkfifoat(dirfd, name, perm) < 0) {
+            int rc;
+            if (__builtin_available(iOS 16.0, *)) {
+                rc = mkfifoat(dirfd, name, perm);
+            } else {
+                char path[PATH_MAX + NAME_MAX + 2];
+                rc = fcntl(dirfd, F_GETPATH, path);
+                if (rc == 0) {
+                    size_t len = strlen(path);
+                    snprintf(path + len, sizeof(path) - len, "/%s", name);
+                    rc = mkfifo(path, perm);
+                }
+            }
+            if (rc < 0) {
                 return fs_reply(iov, total_iov, in.unique, -darwin_to_linux_errno(errno), NULL, 0);
             }
         } else {

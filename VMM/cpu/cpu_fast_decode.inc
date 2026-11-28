@@ -200,6 +200,22 @@ static void cpu_op_native(vcpu_t *cpu, const ir_insn_t *ir,
     CPU_NEXT(cpu, ir + 1, tlb_r, tlb_w);
 }
 
+static bool predecode_unsupported(uint32_t word) {
+    const uint32_t missing = (CPU_HOST_FEAT_FP16 | CPU_HOST_FEAT_JSCVT) & ~cpu_host_features();
+    if (missing == 0U) {
+        return false;
+    }
+    const int32_t index = cpu_pt_find(word);
+    uint32_t features = index < 0 ? 0U : cpu_pt_leaves[index].features;
+    const uint32_t shift_opcode = (word >> 11) & 0x1FU;
+    const bool shift_fixed = ((word & 0x9F800400U) == 0x0F000400U || (word & 0xDF800400U) == 0x5F000400U) &&
+                             (shift_opcode == 0x1CU || shift_opcode == 0x1FU);
+    if ((shift_fixed && ((word >> 20) & 7U) == 1U) || ((features & CPU_HOST_FEAT_FCMA) && ((word >> 22) & 3U) == 1U)) {
+        features |= CPU_HOST_FEAT_FP16;
+    }
+    return (features & missing) != 0U;
+}
+
 static bool predecode_native(uint32_t word, ir_insn_t *out) {
     const int32_t index = cpu_pt_find(word);
     if (index < 0 || (cpu_pt_leaves[index].features & CPU_HOST_NATIVE) == 0U) {
@@ -1101,6 +1117,7 @@ static void cpu_fast_decode(ir_insn_t *ir, const ir_page_t *pg) {
         break;
     }
     case FAST_KIND_CRC32:
+        if (!(cpu_host_features() & CPU_HOST_FEAT_CRC32)) return;
         op = FAST_crc32b + (ir->op - SUBOP_CRC32B);
         break;
     case FAST_KIND_MOPS:

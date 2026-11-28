@@ -1,6 +1,5 @@
 import CSwiptermKit
 import Foundation
-import os
 
 public struct LinuxRootImage: Sendable {
     private struct Metadata: Decodable {
@@ -17,13 +16,13 @@ public struct LinuxRootImage: Sendable {
     }
 
     public static func isInstalled(at root: URL) -> Bool {
-        guard let data = try? Data(contentsOf: root.appending(path: metadataName)),
+        guard let data = try? Data(contentsOf: root.appendingPathComponent(metadataName)),
               let metadata = try? JSONDecoder().decode(Metadata.self, from: data),
               metadata.version == 2
         else {
             return false
         }
-        return FileManager.default.fileExists(atPath: root.appending(path: diskName).path(percentEncoded: false))
+        return FileManager.default.fileExists(atPath: root.appendingPathComponent(diskName).path)
     }
 
     public static func installedKernels(at root: URL) throws -> [String] {
@@ -65,16 +64,17 @@ public struct LinuxRootImage: Sendable {
         #if os(iOS)
             try FileManager.default.setAttributes(
                 [.protectionKey: FileProtectionType.completeUntilFirstUserAuthentication],
-                ofItemAtPath: url.path(percentEncoded: false)
+                ofItemAtPath: url.path
             )
         #endif
     }
 
     fileprivate final class ProgressReporter: @unchecked Sendable {
         let report: @Sendable (Double) -> Void
-        let cancelled = OSAllocatedUnfairLock(initialState: false)
+        let lock = NSLock()
+        var cancelled = false
         var reported = -1.0
-        var nextReport = ContinuousClock.now
+        var nextReport = DispatchTime.now()
         var stopped = false
 
         init(_ report: @escaping @Sendable (Double) -> Void) {
@@ -97,15 +97,15 @@ public struct LinuxRootImage: Sendable {
                 let succeeded = withExtendedLifetime(reporter) {
                     body(Unmanaged.passUnretained(reporter).toOpaque(), { context, fraction in
                         let reporter = Unmanaged<ProgressReporter>.fromOpaque(context!).takeUnretainedValue()
-                        if fraction < 1, reporter.cancelled.withLock({ $0 }) {
+                        if fraction < 1, reporter.lock.withLock({ reporter.cancelled }) {
                             reporter.stopped = true
                             return false
                         }
                         if fraction != reporter.reported {
-                            let now = ContinuousClock.now
+                            let now = DispatchTime.now()
                             if reporter.reported < 0 || fraction >= 1 || now >= reporter.nextReport {
                                 reporter.reported = fraction
-                                reporter.nextReport = now.advanced(by: .milliseconds(100))
+                                reporter.nextReport = now + .milliseconds(100)
                                 reporter.report(fraction)
                             }
                         }
@@ -121,7 +121,7 @@ public struct LinuxRootImage: Sendable {
                 }
             }
         } onCancel: {
-            reporter.cancelled.withLock { $0 = true }
+            reporter.lock.withLock { reporter.cancelled = true }
         }
     }
 }
@@ -231,7 +231,7 @@ public final class LinuxRootImageBuilder: @unchecked Sendable {
                 }
             }
         }
-        try LinuxRootImage.protect(root.appending(path: LinuxRootImage.diskName))
+        try LinuxRootImage.protect(root.appendingPathComponent(LinuxRootImage.diskName))
     }
 
     private final class PackageCollector: @unchecked Sendable {

@@ -5,15 +5,18 @@
 
 enum : uint64_t {
     ID_MIDR_VAL = 0x000F0010ULL,
-    ID_AA64PFR0_VAL = (1ULL << 0) | (1ULL << 4) | (1ULL << 16) | (1ULL << 20) | (1ULL << 56) | (1ULL << 60),
+    ID_AA64PFR0_VAL = (1ULL << 0) | (1ULL << 4) | (1ULL << 56) | (1ULL << 60),
+    ID_AA64PFR0_FP16 = (1ULL << 16) | (1ULL << 20),
     ID_AA64PFR1_VAL = 0x0000000000000000ULL,
     ID_AA64DFR0_VAL = 0x0000000000101006ULL,
     ID_AA64ISAR0_VAL = (2ULL << 4) | (1ULL << 8) | (1ULL << 16) | (2ULL << 20) | (1ULL << 28) |
-                       (1ULL << 44) | (1ULL << 48) | (2ULL << 52) | (2ULL << 56),
+                       (1ULL << 44) | (2ULL << 52) | (2ULL << 56),
+    ID_AA64ISAR0_FHM = 1ULL << 48,
     ID_AA64ISAR0_SHA256 = 1ULL << 12,
     ID_AA64ISAR0_SHA512 = 2ULL << 12,
     ID_AA64ISAR0_SHA3 = 1ULL << 32,
-    ID_AA64ISAR1_VAL = (2ULL << 0) | (1ULL << 12) | (1ULL << 16) | (2ULL << 20) | (1ULL << 36),
+    ID_AA64ISAR1_VAL = (2ULL << 0) | (1ULL << 16) | (2ULL << 20) | (1ULL << 36),
+    ID_AA64ISAR1_JSCVT = 1ULL << 12,
     ID_AA64ISAR1_FRINTTS = 1ULL << 32,
     ID_AA64ISAR1_BF16 = 1ULL << 44,
     ID_AA64ISAR1_I8MM = 1ULL << 52,
@@ -83,6 +86,11 @@ uint32_t cpu_host_features(void) {
             if (sysctlbyname(names[i], &present, &size, nullptr, 0) == 0 && present) {
                 features |= 1U << i;
             }
+        }
+        int present = 0;
+        size_t size = sizeof(present);
+        if (sysctlbyname("hw.optional.armv8_crc32", &present, &size, nullptr, 0) == 0 && present) {
+            features |= CPU_HOST_FEAT_CRC32;
         }
         atomic_store_explicit(&cached, features, memory_order_relaxed);
     }
@@ -545,7 +553,10 @@ void cpu_op_sysreg_mrs(vcpu_t *cpu, const ir_insn_t *ir,
         break;
     case A64_SYSREG_REVIDR_EL1: val = 0; break;
     case A64_SYSREG_AIDR_EL1: val = 0; break;
-    case A64_SYSREG_ID_AA64PFR0_EL1: val = ID_AA64PFR0_VAL | (cpu->has_el2 ? ID_AA64PFR0_EL2 : 0); break;
+    case A64_SYSREG_ID_AA64PFR0_EL1:
+        val = ID_AA64PFR0_VAL | ((cpu_host_features() & CPU_HOST_FEAT_FP16) ? ID_AA64PFR0_FP16 : 0) |
+              (cpu->has_el2 ? ID_AA64PFR0_EL2 : 0);
+        break;
     case A64_SYSREG_ID_AA64PFR1_EL1: val = ID_AA64PFR1_VAL; break;
     case A64_SYSREG_ID_AA64DFR0_EL1: val = ID_AA64DFR0_VAL; break;
     case A64_SYSREG_ID_AA64DFR1_EL1: val = 0; break;
@@ -554,12 +565,14 @@ void cpu_op_sysreg_mrs(vcpu_t *cpu, const ir_insn_t *ir,
     case A64_SYSREG_ID_AA64ISAR0_EL1: {
         uint32_t host = cpu_host_features();
         val = ID_AA64ISAR0_VAL | ((host & CPU_HOST_FEAT_SHA512) ? ID_AA64ISAR0_SHA512 : ID_AA64ISAR0_SHA256) |
-              ((host & CPU_HOST_FEAT_SHA3) ? ID_AA64ISAR0_SHA3 : 0);
+              ((host & CPU_HOST_FEAT_SHA3) ? ID_AA64ISAR0_SHA3 : 0) |
+              ((host & CPU_HOST_FEAT_FP16) ? ID_AA64ISAR0_FHM : 0);
         break;
     }
     case A64_SYSREG_ID_AA64ISAR1_EL1: {
         uint32_t host = cpu_host_features();
-        val = ID_AA64ISAR1_VAL | ((host & CPU_HOST_FEAT_FRINTTS) ? ID_AA64ISAR1_FRINTTS : 0) |
+        val = ID_AA64ISAR1_VAL | ((host & CPU_HOST_FEAT_JSCVT) ? ID_AA64ISAR1_JSCVT : 0) |
+              ((host & CPU_HOST_FEAT_FRINTTS) ? ID_AA64ISAR1_FRINTTS : 0) |
               ((host & CPU_HOST_FEAT_BF16) ? ID_AA64ISAR1_BF16 : 0) |
               ((host & CPU_HOST_FEAT_I8MM) ? ID_AA64ISAR1_I8MM : 0);
         break;

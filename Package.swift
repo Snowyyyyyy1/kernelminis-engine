@@ -4,7 +4,7 @@ import PackageDescription
 
 let package = Package(
     name: "SwiptermKit",
-    platforms: [.iOS(.v17), .macOS(.v14)],
+    platforms: [.iOS(.v15), .macOS(.v14)],
     products: [
         .library(name: "SwiptermKit", targets: ["SwiptermKit"]),
     ],

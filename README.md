@@ -4,7 +4,7 @@
 
 ## Requirements
 
-- iOS 17.0+
+- iOS 15.0+
 
 ## Architecture
 

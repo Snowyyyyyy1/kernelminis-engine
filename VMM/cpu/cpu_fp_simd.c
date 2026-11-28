@@ -4,21 +4,34 @@
 #include <arm_neon.h>
 #include <math.h>
 
+__attribute__((target("crc")))
+static uint32_t hw_crc32(uint32_t op, uint32_t acc, uint64_t val) {
+    switch (op) {
+    case SUBOP_CRC32B:  return __crc32b(acc, (uint8_t)val);
+    case SUBOP_CRC32H:  return __crc32h(acc, (uint16_t)val);
+    case SUBOP_CRC32W:  return __crc32w(acc, (uint32_t)val);
+    case SUBOP_CRC32X:  return __crc32d(acc, val);
+    case SUBOP_CRC32CB: return __crc32cb(acc, (uint8_t)val);
+    case SUBOP_CRC32CH: return __crc32ch(acc, (uint16_t)val);
+    case SUBOP_CRC32CW: return __crc32cw(acc, (uint32_t)val);
+    default:            return __crc32cd(acc, val);
+    }
+}
+
+static uint32_t soft_crc32(uint32_t op, uint32_t acc, uint64_t val) {
+    const uint32_t bits = 8U << ((op - SUBOP_CRC32B) & 3U);
+    const uint32_t poly = op >= SUBOP_CRC32CB ? 0x82F63B78U : 0xEDB88320U;
+    for (uint32_t i = 0; i < bits; ++i) {
+        acc = ((acc ^ (uint32_t)(val >> i)) & 1U) ? (acc >> 1) ^ poly : acc >> 1;
+    }
+    return acc;
+}
+
 void cpu_op_crc32(vcpu_t *cpu, const ir_insn_t *ir,
                   softtlb_entry_t *tlb_r, softtlb_entry_t *tlb_w) {
     uint32_t acc = (uint32_t)cpu_get_x(cpu, ir->rn);
     uint64_t val = cpu_get_x(cpu, ir->rm);
-    uint32_t res = 0;
-    switch (ir->op) {
-    case SUBOP_CRC32B:  res = __crc32b(acc, (uint8_t)val); break;
-    case SUBOP_CRC32H:  res = __crc32h(acc, (uint16_t)val); break;
-    case SUBOP_CRC32W:  res = __crc32w(acc, (uint32_t)val); break;
-    case SUBOP_CRC32X:  res = __crc32d(acc, val); break;
-    case SUBOP_CRC32CB: res = __crc32cb(acc, (uint8_t)val); break;
-    case SUBOP_CRC32CH: res = __crc32ch(acc, (uint16_t)val); break;
-    case SUBOP_CRC32CW: res = __crc32cw(acc, (uint32_t)val); break;
-    case SUBOP_CRC32CX: res = __crc32cd(acc, val); break;
-    }
+    uint32_t res = (cpu_host_features() & CPU_HOST_FEAT_CRC32) ? hw_crc32(ir->op, acc, val) : soft_crc32(ir->op, acc, val);
     cpu_set_x(cpu, ir->rd, (uint64_t)res);
     CPU_NEXT(cpu, ir + 1, tlb_r, tlb_w);
 }

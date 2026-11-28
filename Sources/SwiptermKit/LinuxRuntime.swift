@@ -327,13 +327,13 @@ public final class LinuxRuntime: @unchecked Sendable {
         try? withActiveHandle { swipterm_resume($0) }
     }
 
-    public func waitReady(timeout: Duration) async throws {
+    public func waitReady(timeout: TimeInterval) async throws {
         try await withThrowingTaskGroup(of: Void.self) { group in
             group.addTask {
                 try await self.callbacks.readiness.wait()
             }
             group.addTask {
-                try await Task.sleep(for: timeout)
+                try await Task.sleep(nanoseconds: UInt64(timeout * 1_000_000_000))
                 throw LinuxError.ETIMEDOUT
             }
             _ = try await group.next()
@@ -394,7 +394,7 @@ public final class LinuxRuntime: @unchecked Sendable {
     }
 
     public func mount(_ hostDirectory: URL, at guestPath: String, readOnly: Bool) async throws {
-        let hostPath = hostDirectory.path(percentEncoded: false)
+        let hostPath = hostDirectory.path
         try await withActiveHandleBlocking { runtimeHandle in
             try check(swipterm_mount(runtimeHandle, hostPath, guestPath, readOnly))
         }

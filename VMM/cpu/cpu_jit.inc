@@ -977,6 +977,8 @@ static bool jit_dp_fields(a64_dec_op_t dec, jit_fields_t *f, bool *keep) {
     case A64_DEC_DP_2SRC_LSRV:
     case A64_DEC_DP_2SRC_ASRV:
     case A64_DEC_DP_2SRC_RORV:
+        *f = (jit_fields_t){F_ZR, F_ZR, F_ZR, F_NONE};
+        return true;
     case A64_DEC_DP_2SRC_CRC32B:
     case A64_DEC_DP_2SRC_CRC32H:
     case A64_DEC_DP_2SRC_CRC32W:
@@ -986,7 +988,7 @@ static bool jit_dp_fields(a64_dec_op_t dec, jit_fields_t *f, bool *keep) {
     case A64_DEC_DP_2SRC_CRC32CW:
     case A64_DEC_DP_2SRC_CRC32CX:
         *f = (jit_fields_t){F_ZR, F_ZR, F_ZR, F_NONE};
-        return true;
+        return (cpu_host_features() & CPU_HOST_FEAT_CRC32) != 0U;
     case A64_DEC_CONDCMP_REG_CCMN:
     case A64_DEC_CONDCMP_REG_CCMP:
         *f = (jit_fields_t){F_NONE, F_ZR, F_ZR, F_NONE};
@@ -1264,8 +1266,8 @@ static jit_kind_t jit_classify(uint32_t word, const ir_insn_t *ir, const ir_page
     case A64_DEC_LOADLIT: return JIT_LIT;
     case A64_DEC_LDST_ORD: return JIT_ORD;
     case A64_DEC_LDAPSTL_UNSCALED: return JIT_RCPC;
-    case A64_DEC_LDST_EXCLR: return JIT_EXCL;
-    case A64_DEC_LDST_EXCLP: return JIT_EXCLP;
+    case A64_DEC_LDST_EXCLR: return (cpu_host_features() & CPU_HOST_FEAT_LSE) ? JIT_EXCL : JIT_HELPER;
+    case A64_DEC_LDST_EXCLP: return (cpu_host_features() & CPU_HOST_FEAT_LSE) ? JIT_EXCLP : JIT_HELPER;
     case A64_DEC_LSE_MEMOP:
     case A64_DEC_LSE_CAS: {
         const cpu_pt_leaf_t *leaf = cpu_pt_lookup(word, &offset);

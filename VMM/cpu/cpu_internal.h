@@ -765,12 +765,14 @@ enum : uint32_t {
 #define CPU_HOST_FEATURE_INDEX(name) CPU_HOST_INDEX_##name,
     CPU_HOST_FEATURES(CPU_HOST_FEATURE_INDEX)
 #undef CPU_HOST_FEATURE_INDEX
+    CPU_HOST_INDEX_CRC32,
 };
 
 enum : uint32_t {
 #define CPU_HOST_FEATURE_BIT(name) CPU_HOST_FEAT_##name = 1U << CPU_HOST_INDEX_##name,
     CPU_HOST_FEATURES(CPU_HOST_FEATURE_BIT)
 #undef CPU_HOST_FEATURE_BIT
+    CPU_HOST_FEAT_CRC32 = 1U << CPU_HOST_INDEX_CRC32,
 };
 
 uint32_t cpu_host_features(void);

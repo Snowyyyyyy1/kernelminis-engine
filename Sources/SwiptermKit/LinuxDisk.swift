@@ -8,7 +8,7 @@ public final class LinuxDisk: Sendable {
     private let id: UInt32
 
     init(runtime: LinuxRuntime, root: URL, readOnly: Bool) async throws {
-        let rootPath = root.path(percentEncoded: false)
+        let rootPath = root.path
         id = try await runtime.withActiveHandleBlocking { runtimeHandle in
             var id: UInt32 = 0
             try check(swipterm_disk_attach(runtimeHandle, rootPath, readOnly, &id))

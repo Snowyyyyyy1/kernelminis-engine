@@ -21,7 +21,7 @@ public enum HTTPClient {
         let (call, response, httpResponse) = try await execute(url)
         let handler = DownloadHandler(onProgress: progress)
         try await perform(call) {
-            try response.download(destination.path(percentEncoded: false), handler: handler)
+            try response.download(destination.path, handler: handler)
         }
         return httpResponse
     }

@@ -24,7 +24,7 @@ import (
 
 const (
 	gomobileModule = "github.com/sagernet/gomobile"
-	iosVersion     = "17.0"
+	iosVersion     = "15.0"
 	macOSVersion   = "14.0"
 	frameworkName  = "LibSwipterm"
 	buildPath      = "build"
@@ -59,7 +59,7 @@ var platforms = []platform{
 	{
 		sdk:               "iphoneos",
 		target:            "arm64-apple-ios" + iosVersion,
-		cpu:               "apple-a10",
+		cpu:               "apple-a7",
 		slice:             "ios-arm64",
 		bundlePlatform:    "iPhoneOS",
 		minimumVersionKey: "MinimumOSVersion",
