@@ -1,5 +1,5 @@
 #include "swiptermd.h"
-#include "connect_bpf.h"
+#include "sock_addr_bpf.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -27,6 +27,7 @@ static const unsigned long api_mount_flags = MS_NOSUID | MS_NODEV | MS_NOEXEC;
 
 static int g_device_map = -1;
 static int g_sessions_dir = -1;
+static int g_bind_events = -1;
 
 typedef struct device_key {
     uint32_t type;
@@ -194,39 +195,85 @@ bool cgroup_membership(const char *proc_cgroup, char *group, size_t cap) {
     return snprintf(group, cap, "%s", line) < (int)cap;
 }
 
-static void connect_policy_attach(void) {
-    static const struct {
-        const uint64_t *insns;
-        uint32_t cnt;
-        uint32_t attach_type;
-    } programs[] = {
-        {connect4_prog, sizeof(connect4_prog) / sizeof(connect4_prog[0]), BPF_CGROUP_INET4_CONNECT},
-        {connect6_prog, sizeof(connect6_prog) / sizeof(connect6_prog[0]), BPF_CGROUP_INET6_CONNECT},
-    };
+static int bpf_map_create(uint32_t type, uint32_t key_size, uint32_t value_size, uint32_t max_entries) {
+    union bpf_attr attr;
+    memset(&attr, 0, sizeof(attr));
+    attr.map_type = type;
+    attr.key_size = key_size;
+    attr.value_size = value_size;
+    attr.max_entries = max_entries;
+    int fd = (int)syscall(SYS_bpf, BPF_MAP_CREATE, &attr, sizeof(attr));
+    if (fd >= 0)
+        (void)fcntl(fd, F_SETFD, FD_CLOEXEC);
+    return fd;
+}
+
+static bool sock_addr_attach(int cgroup, const int *maps, const uint64_t *prog, size_t size, uint32_t attach_type) {
     static const char license[] = "GPL";
+    struct bpf_insn insns[size / sizeof(struct bpf_insn)];
+    memcpy(insns, prog, size);
+    size_t count = size / sizeof(insns[0]);
+    for (size_t i = 0; i < count; i++) {
+        if (insns[i].code != (BPF_LD | BPF_IMM | BPF_DW))
+            continue;
+        if (insns[i].src_reg == BPF_PSEUDO_MAP_FD)
+            insns[i].imm = maps[insns[i].imm];
+        i++;
+    }
+    union bpf_attr attr;
+    memset(&attr, 0, sizeof(attr));
+    attr.prog_type = BPF_PROG_TYPE_CGROUP_SOCK_ADDR;
+    attr.expected_attach_type = attach_type;
+    attr.insns = (uint64_t)(uintptr_t)insns;
+    attr.insn_cnt = (uint32_t)count;
+    attr.license = (uint64_t)(uintptr_t)license;
+    int prog_fd = (int)syscall(SYS_bpf, BPF_PROG_LOAD, &attr, sizeof(attr));
+    if (prog_fd < 0)
+        return false;
+    memset(&attr, 0, sizeof(attr));
+    attr.target_fd = (uint32_t)cgroup;
+    attr.attach_bpf_fd = (uint32_t)prog_fd;
+    attr.attach_type = attach_type;
+    attr.attach_flags = BPF_F_ALLOW_MULTI;
+    bool attached = syscall(SYS_bpf, BPF_PROG_ATTACH, &attr, sizeof(attr)) == 0;
+    close(prog_fd);
+    return attached;
+}
+
+#define SOCK_ADDR_ATTACH(name, attach_type) sock_addr_attach(cgroup, maps, name##_prog, sizeof(name##_prog), attach_type)
+
+static void sock_addr_policy_attach(void) {
     int cgroup = open(CGROUP_MACHINE, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     if (cgroup < 0)
         return;
-    for (size_t i = 0; i < sizeof(programs) / sizeof(programs[0]); i++) {
-        union bpf_attr attr;
-        memset(&attr, 0, sizeof(attr));
-        attr.prog_type = BPF_PROG_TYPE_CGROUP_SOCK_ADDR;
-        attr.expected_attach_type = programs[i].attach_type;
-        attr.insns = (uint64_t)(uintptr_t)programs[i].insns;
-        attr.insn_cnt = programs[i].cnt;
-        attr.license = (uint64_t)(uintptr_t)license;
-        int prog = (int)syscall(SYS_bpf, BPF_PROG_LOAD, &attr, sizeof(attr));
-        if (prog < 0)
-            continue;
-        memset(&attr, 0, sizeof(attr));
-        attr.target_fd = (uint32_t)cgroup;
-        attr.attach_bpf_fd = (uint32_t)prog;
-        attr.attach_type = programs[i].attach_type;
-        attr.attach_flags = BPF_F_ALLOW_MULTI;
-        (void)syscall(SYS_bpf, BPF_PROG_ATTACH, &attr, sizeof(attr));
-        close(prog);
+    int maps[SOCK_ADDR_MAP_COUNT] = {
+        [SOCK_ADDR_MAP_REDIRECTS] =
+            bpf_map_create(BPF_MAP_TYPE_LRU_HASH, sizeof(uint64_t) + 2 * sizeof(uint32_t), sizeof(uint32_t), 4096),
+        [SOCK_ADDR_MAP_BINDS] = bpf_map_create(BPF_MAP_TYPE_RINGBUF, 0, 0, (uint32_t)sysconf(_SC_PAGESIZE)),
+    };
+    (void)SOCK_ADDR_ATTACH(connect4, BPF_CGROUP_INET4_CONNECT);
+    (void)SOCK_ADDR_ATTACH(connect6, BPF_CGROUP_INET6_CONNECT);
+    if (SOCK_ADDR_ATTACH(udp_recvmsg4, BPF_CGROUP_UDP4_RECVMSG)) {
+        (void)SOCK_ADDR_ATTACH(udp_sendmsg4, BPF_CGROUP_UDP4_SENDMSG);
+        (void)SOCK_ADDR_ATTACH(udp_connect4, BPF_CGROUP_INET4_CONNECT);
+    }
+    if (SOCK_ADDR_ATTACH(udp_recvmsg6, BPF_CGROUP_UDP6_RECVMSG)) {
+        (void)SOCK_ADDR_ATTACH(udp_sendmsg6, BPF_CGROUP_UDP6_SENDMSG);
+        (void)SOCK_ADDR_ATTACH(udp_connect6, BPF_CGROUP_INET6_CONNECT);
+    }
+    if (SOCK_ADDR_ATTACH(udp_bind4, BPF_CGROUP_INET4_BIND) && SOCK_ADDR_ATTACH(udp_bind6, BPF_CGROUP_INET6_BIND)) {
+        g_bind_events = maps[SOCK_ADDR_MAP_BINDS];
+        maps[SOCK_ADDR_MAP_BINDS] = -1;
+    }
+    for (size_t i = 0; i < SOCK_ADDR_MAP_COUNT; i++) {
+        if (maps[i] >= 0)
+            close(maps[i]);
     }
     close(cgroup);
+}
+
+int sock_addr_bind_events(void) {
+    return g_bind_events;
 }
 
 int cgroup_setup(void) {
@@ -245,7 +292,7 @@ int cgroup_setup(void) {
     }
     rc = device_policy_attach();
     if (rc == 0)
-        connect_policy_attach();
+        sock_addr_policy_attach();
     return rc;
 }
 

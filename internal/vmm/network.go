@@ -44,6 +44,7 @@ const (
 )
 
 type Listener struct {
+	UDP     bool
 	Address netip.AddrPort
 	Added   bool
 }
@@ -134,6 +135,7 @@ func (n *Network) TakeListeners(listeners []Listener) ([]Listener, bool) {
 			address = netip.AddrFrom4(*(*[4]byte)(unsafe.Pointer(&entry.address)))
 		}
 		listeners = append(listeners, Listener{
+			UDP:     entry.protocol == C.SWIPTERM_NETWORK_LISTENER_UDP,
 			Address: netip.AddrPortFrom(address, port),
 			Added:   entry.action == C.SWIPTERM_NETWORK_LISTENER_ADDED,
 		})
@@ -141,8 +143,8 @@ func (n *Network) TakeListeners(listeners []Listener) ([]Listener, bool) {
 	return listeners, bool(reset)
 }
 
-func (n *Network) Bridge(inet6 bool, fd int, port uint16) error {
-	rc := C.swipterm_network_bridge(n.handle, C.bool(inet6), C.int(fd), C.uint16_t(port))
+func (n *Network) Bridge(udp bool, inet6 bool, fd int, port uint16) error {
+	rc := C.swipterm_network_bridge(n.handle, C.bool(udp), C.bool(inet6), C.int(fd), C.uint16_t(port))
 	if rc < 0 {
 		return syscall.Errno(-rc)
 	}

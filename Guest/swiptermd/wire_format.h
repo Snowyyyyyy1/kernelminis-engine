@@ -9,7 +9,7 @@
 #include <string.h>
 
 enum {
-    SWIPTERMD_MIRROR_ENTRY_WIRE_SIZE = 20,
+    SWIPTERMD_MIRROR_ENTRY_WIRE_SIZE = 21,
     SWIPTERMD_HELLO_REQ_SIZE = 12,
     SWIPTERMD_ERR_REPLY_SIZE = 4,
     SWIPTERMD_U32_MSG_SIZE = 4,
@@ -191,6 +191,7 @@ static inline bool swiptermd_r_str_copy(swiptermd_buf_r_t *r, char *dst, size_t 
 static inline void swiptermd_mirror_entry_encode(swiptermd_buf_w_t *w,
                                                  const swiptermd_mirror_entry_t *e) {
     swiptermd_w_u8(w, e->family);
+    swiptermd_w_u8(w, e->protocol);
     swiptermd_w_u8(w, e->action);
     swiptermd_w_u16(w, e->port);
     swiptermd_w_raw(w, e->addr, sizeof(e->addr));
@@ -199,6 +200,7 @@ static inline void swiptermd_mirror_entry_encode(swiptermd_buf_w_t *w,
 static inline void swiptermd_mirror_entry_decode(swiptermd_buf_r_t *r,
                                                  swiptermd_mirror_entry_t *e) {
     e->family = swiptermd_r_u8(r);
+    e->protocol = swiptermd_r_u8(r);
     e->action = swiptermd_r_u8(r);
     e->port = swiptermd_r_u16(r);
     swiptermd_r_raw(r, e->addr, sizeof(e->addr));

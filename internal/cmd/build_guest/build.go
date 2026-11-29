@@ -1,6 +1,7 @@
 package main
 
 import (
+	"cmp"
 	"compress/gzip"
 	"debug/elf"
 	"encoding/binary"
@@ -25,6 +26,7 @@ const (
 	e2fsprogsURL     = "https://cdn.kernel.org/pub/linux/kernel/people/tytso/e2fsprogs/v" + e2fsprogsVersion + "/e2fsprogs-" + e2fsprogsVersion + ".tar.xz"
 	sourceStamp      = ".swipterm-stamp"
 	downloadRetries  = 3
+	bpfPseudoMapFD   = 1
 )
 
 var (
@@ -201,11 +203,11 @@ func (b *builder) buildE2fsprogs() error {
 }
 
 func (b *builder) buildBPF() error {
-	object := filepath.Join(buildPath, "connect.bpf.o")
+	object := filepath.Join(buildPath, "sock_addr.bpf.o")
 	defer os.Remove(object)
 	err := tool.Run(exec.Command(
 		"clang", "-target", "bpfel", "-mcpu=v2", "-O2", "-Wall", "-Wextra", "-Werror",
-		"-c", filepath.Join(guestPath, "swiptermd", "connect.bpf.c"), "-o", object,
+		"-c", filepath.Join(guestPath, "swiptermd", "sock_addr.bpf.c"), "-o", object,
 	))
 	if err != nil {
 		return err
@@ -215,28 +217,63 @@ func (b *builder) buildBPF() error {
 		return E.Cause(err, "open BPF object")
 	}
 	defer file.Close()
+	symbols, err := file.Symbols()
+	if err != nil {
+		return E.Cause(err, "read BPF symbols")
+	}
+	mapSection := slices.IndexFunc(file.Sections, func(section *elf.Section) bool {
+		return section.Name == "maps"
+	})
+	maps := common.Filter(symbols, func(symbol elf.Symbol) bool {
+		return int(symbol.Section) == mapSection
+	})
+	slices.SortFunc(maps, func(a, b elf.Symbol) int {
+		return cmp.Compare(a.Value, b.Value)
+	})
 	var header strings.Builder
-	header.WriteString("#include <stdint.h>\n")
-	for _, name := range []string{"connect4", "connect6"} {
-		section := file.Section(name)
-		if section == nil {
-			return E.New("missing BPF section ", name)
+	header.WriteString("#include <stdint.h>\n\nenum {\n")
+	for _, symbol := range maps {
+		header.WriteString("    SOCK_ADDR_MAP_" + strings.ToUpper(symbol.Name) + ",\n")
+	}
+	header.WriteString("    SOCK_ADDR_MAP_COUNT,\n};\n")
+	for _, section := range file.Sections {
+		if section.Type != elf.SHT_PROGBITS || section.Flags&elf.SHF_EXECINSTR == 0 || section.Size == 0 {
+			continue
 		}
 		data, err := section.Data()
 		if err != nil {
-			return E.Cause(err, "read BPF section ", name)
+			return E.Cause(err, "read BPF section ", section.Name)
 		}
-		if len(data) == 0 || len(data)%8 != 0 {
-			return E.New("invalid BPF section ", name, " length ", len(data))
+		if len(data)%8 != 0 {
+			return E.New("invalid BPF section ", section.Name, " length ", len(data))
 		}
-		header.WriteString("\nstatic const uint64_t " + name + "_prog[] = {\n")
+		relocations := file.Section(".rel" + section.Name)
+		if relocations != nil {
+			entries, err := relocations.Data()
+			if err != nil {
+				return E.Cause(err, "read BPF relocations of ", section.Name)
+			}
+			for ; len(entries) >= 16; entries = entries[16:] {
+				offset := binary.LittleEndian.Uint64(entries)
+				symbol := symbols[binary.LittleEndian.Uint64(entries[8:])>>32-1]
+				index := slices.IndexFunc(maps, func(candidate elf.Symbol) bool {
+					return candidate.Name == symbol.Name
+				})
+				if index < 0 || offset+8 > uint64(len(data)) {
+					return E.New("unsupported BPF relocation against ", symbol.Name, " in ", section.Name)
+				}
+				data[offset+1] |= bpfPseudoMapFD << 4
+				binary.LittleEndian.PutUint32(data[offset+4:], uint32(index))
+			}
+		}
+		header.WriteString("\nstatic const uint64_t " + section.Name + "_prog[] = {\n")
 		for offset := 0; offset < len(data); offset += 8 {
 			word := binary.LittleEndian.Uint64(data[offset : offset+8])
 			header.WriteString("    0x" + strconv.FormatUint(word, 16) + "ULL,\n")
 		}
 		header.WriteString("};\n")
 	}
-	return os.WriteFile(filepath.Join(buildPath, "connect_bpf.h"), []byte(header.String()), 0o644)
+	return os.WriteFile(filepath.Join(buildPath, "sock_addr_bpf.h"), []byte(header.String()), 0o644)
 }
 
 func (b *builder) buildDaemons() error {

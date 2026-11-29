@@ -20,10 +20,6 @@ func (n *Network) Handle() int64 {
 	return int64(n.stack.Handle())
 }
 
-func (n *Network) ResetNetwork() {
-	n.stack.ResetNetwork()
-}
-
 func (n *Network) Close() error {
 	return n.stack.Close()
 }

@@ -36,10 +36,12 @@ typedef enum {
 
 enum {
     SWIPTERM_NETWORK_LISTENER_ADDED = 1,
+    SWIPTERM_NETWORK_LISTENER_UDP = 17,
 };
 
 typedef struct {
     uint8_t family;
+    uint8_t protocol;
     uint8_t action;
     uint16_t port;
     uint8_t address[16];
@@ -60,6 +62,6 @@ int swipterm_network_push_rx(swipterm_network *network, const uint8_t *frame, si
 uint64_t swipterm_network_features(swipterm_network *network);
 size_t swipterm_network_take_listeners(swipterm_network *network, swipterm_network_listener *listeners,
                                        size_t capacity, bool *reset_out);
-int swipterm_network_bridge(swipterm_network *network, bool inet6, int fd, uint16_t port);
+int swipterm_network_bridge(swipterm_network *network, bool udp, bool inet6, int fd, uint16_t port);
 
 #endif

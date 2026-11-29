@@ -4,12 +4,12 @@ import (
 	"context"
 	"io"
 	"net"
+	"net/netip"
 	"sync"
 	"syscall"
 	"time"
 
 	"github.com/sagernet/sing-tun"
-	"github.com/sagernet/sing/common/bufio"
 	M "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
 )
@@ -19,7 +19,11 @@ const (
 	udpSendBuffer     = 256 << 10
 )
 
-func newConnection(ctx context.Context, conn net.Conn, destination M.Socksaddr, onClose N.CloseHandlerFunc) {
+type ConnectionManager struct {
+	mirror *portMirror
+}
+
+func (m *ConnectionManager) NewConnection(ctx context.Context, conn *tun.GoConn, destination M.Socksaddr, onClose N.CloseHandlerFunc) {
 	dialer := net.Dialer{Timeout: tcpConnectTimeout}
 	remote, err := dialer.DialContext(ctx, N.NetworkTCP, destination.String())
 	if err != nil {
@@ -32,49 +36,45 @@ func newConnection(ctx context.Context, conn net.Conn, destination M.Socksaddr, 
 		N.CloseOnHandshakeFailure(conn, onClose, err)
 		return
 	}
-	splice(ctx, conn.(*tun.GoConn), remote, onClose)
+	spliceConnection(conn, remote.(*net.TCPConn), onClose)
 }
 
-func splice(ctx context.Context, conn *tun.GoConn, remote net.Conn, onClose N.CloseHandlerFunc) {
-	socket := &spliceSocket{conn: remote.(syscallCloser)}
-	if conn.Splice(socket, tun.SpliceOptions{OnClose: closeHandler(conn, onClose)}) {
-		return
-	}
-	go func() {
-		closeHandler(conn, onClose)(bufio.CopyConn(ctx, conn, remote))
+func spliceConnection(conn *tun.GoConn, remote *net.TCPConn, onClose N.CloseHandlerFunc) {
+	onClose = closeHandler(conn, onClose)
+	if !conn.Splice(&spliceSocket{conn: remote}, tun.SpliceOptions{OnClose: onClose}) {
 		remote.Close()
-	}()
+		onClose(net.ErrClosed)
+	}
 }
 
-func newPacketConnection(ctx context.Context, conn N.PacketConn, destination M.Socksaddr, onClose N.CloseHandlerFunc) {
-	remote, err := net.ListenUDP(N.NetworkUDP, nil)
-	if err == nil {
-		err = remote.SetWriteBuffer(udpSendBuffer)
-		if err != nil {
-			remote.Close()
-		}
-	}
+func (m *ConnectionManager) NewPacketConnection(conn *tun.UDPNatConn, source netip.AddrPort, onClose N.CloseHandlerFunc) {
+	remote, mirrored, err := m.mirror.listenOutbound(source)
 	if err != nil {
 		N.CloseOnHandshakeFailure(conn, onClose, err)
 		return
 	}
-	err = N.ReportPacketConnHandshakeSuccess(conn, remote)
-	if err != nil {
-		remote.Close()
-		N.CloseOnHandshakeFailure(conn, onClose, err)
-		return
+	closeConn := closeHandler(conn, onClose)
+	onClose = func(err error) {
+		closeConn(err)
+		go m.mirror.releaseOutbound(source, remote)
 	}
-	socket := &spliceSocket{conn: remote}
-	if conn.(*tun.UDPNatConn).Splice(socket, tun.SplicePacketOptions{
-		SpliceOptions: tun.SpliceOptions{OnClose: closeHandler(conn, onClose)},
-		Timeout:       udpTimeout,
+	timeout := udpTimeout
+	if mirrored {
+		timeout = 0
+		conn.SetTimeout(0)
+	}
+	gateway, loopback := M.Socksaddr{Addr: inet4Gateway}, M.Socksaddr{Addr: netip.AddrFrom4([4]byte{127, 0, 0, 1})}
+	if source.Addr().Is6() {
+		gateway, loopback = M.Socksaddr{Addr: inet6Gateway}, M.Socksaddr{Addr: netip.IPv6Loopback()}
+	}
+	if !conn.Splice(remote, tun.SplicePacketOptions{
+		SpliceOptions: tun.SpliceOptions{OnClose: onClose},
+		Timeout:       timeout,
+		NAT:           tun.PacketNAT{Origin: gateway, Destination: loopback},
 	}) {
-		return
-	}
-	go func() {
-		closeHandler(conn, onClose)(bufio.CopyPacketConn(ctx, conn, bufio.NewPacketConn(remote)))
 		remote.Close()
-	}()
+		onClose(net.ErrClosed)
+	}
 }
 
 func closeHandler(conn io.Closer, onClose N.CloseHandlerFunc) N.CloseHandlerFunc {

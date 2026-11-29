@@ -3,21 +3,31 @@ package netstack
 import (
 	"context"
 	"errors"
+	"io"
+	"maps"
 	"net"
 	"net/netip"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	E "github.com/sagernet/sing/common/exceptions"
+	N "github.com/sagernet/sing/common/network"
 	"github.com/swipt-automation/SwiptermKit/internal/vmm"
 
 	"golang.org/x/sys/unix"
 )
 
 type mirrorKey struct {
+	udp   bool
 	inet6 bool
 	port  uint16
+}
+
+type guestListener struct {
+	udp     bool
+	address netip.AddrPort
 }
 
 type mirrorBinding struct {
@@ -26,27 +36,51 @@ type mirrorBinding struct {
 	bridge bool
 }
 
-type mirrorListener struct {
+type mirrorHost interface {
+	io.Closer
+	rebind(binding mirrorBinding) bool
+}
+
+type tcpMirror struct {
 	listener *net.TCPListener
-	bind     netip.Addr
 	binding  atomic.Pointer[mirrorBinding]
 }
 
+func (t *tcpMirror) rebind(binding mirrorBinding) bool {
+	if t.binding.Load().bind != binding.bind {
+		return false
+	}
+	t.binding.Store(&binding)
+	return true
+}
+
+func (t *tcpMirror) Close() error {
+	return t.listener.Close()
+}
+
 type portMirror struct {
-	stack   *Stack
-	access  sync.Mutex
-	closed  bool
-	guest   map[netip.AddrPort]struct{}
-	hosts   map[mirrorKey]*mirrorListener
-	workers sync.WaitGroup
+	stack      *Stack
+	access     sync.Mutex
+	closed     bool
+	generation uint64
+	canary     *net.UDPConn
+	guest      map[guestListener]struct{}
+	hosts      map[mirrorKey]mirrorHost
+	bindings   map[mirrorKey]mirrorBinding
+	outbound   map[netip.AddrPort]udpOutbound
+	workers    sync.WaitGroup
 }
 
 func newPortMirror(stack *Stack) *portMirror {
-	return &portMirror{
-		stack: stack,
-		guest: make(map[netip.AddrPort]struct{}),
-		hosts: make(map[mirrorKey]*mirrorListener),
+	m := &portMirror{
+		stack:    stack,
+		guest:    make(map[guestListener]struct{}),
+		hosts:    make(map[mirrorKey]mirrorHost),
+		bindings: make(map[mirrorKey]mirrorBinding),
+		outbound: make(map[netip.AddrPort]udpOutbound),
 	}
+	m.watchLocked()
+	return m
 }
 
 func (m *portMirror) update(listeners []vmm.Listener, reset bool) {
@@ -55,27 +89,28 @@ func (m *portMirror) update(listeners []vmm.Listener, reset bool) {
 	if m.closed {
 		return
 	}
-	ports := make(map[uint16]struct{})
+	ports := make(map[mirrorKey]struct{})
 	if reset {
-		for address := range m.guest {
-			ports[address.Port()] = struct{}{}
+		for listener := range m.guest {
+			ports[mirrorKey{udp: listener.udp, port: listener.address.Port()}] = struct{}{}
 		}
 		clear(m.guest)
 	}
 	for _, listener := range listeners {
+		key := guestListener{udp: listener.UDP, address: listener.Address}
 		if listener.Added {
-			m.guest[listener.Address] = struct{}{}
+			m.guest[key] = struct{}{}
 		} else {
-			delete(m.guest, listener.Address)
+			delete(m.guest, key)
 		}
-		ports[listener.Address.Port()] = struct{}{}
+		ports[mirrorKey{udp: listener.UDP, port: listener.Address.Port()}] = struct{}{}
 	}
 	for port := range ports {
-		m.reconcileLocked(port)
+		m.reconcileLocked(port.udp, port.port)
 	}
 }
 
-func (m *portMirror) reconcileLocked(port uint16) {
+func (m *portMirror) reconcileLocked(udp bool, port uint16) {
 	var (
 		inet4Network  bool
 		inet6Any      bool
@@ -83,11 +118,11 @@ func (m *portMirror) reconcileLocked(port uint16) {
 		inet6Loopback bool
 		inet4Loopback netip.Addr
 	)
-	for address := range m.guest {
-		if address.Port() != port {
+	for listener := range m.guest {
+		if listener.udp != udp || listener.address.Port() != port {
 			continue
 		}
-		addr := address.Addr()
+		addr := listener.address.Addr()
 		switch {
 		case addr == netip.IPv4Unspecified() || addr == inet4Guest:
 			inet4Network = true
@@ -105,6 +140,8 @@ func (m *portMirror) reconcileLocked(port uint16) {
 	switch {
 	case inet4Network:
 		inet4 = mirrorBinding{bind: netip.IPv4Unspecified(), target: netip.AddrPortFrom(inet4Guest, port)}
+	case inet6Any && udp:
+		inet4 = mirrorBinding{bind: netip.IPv4Unspecified(), target: netip.AddrPortFrom(inet4Guest, port)}
 	case inet6Any:
 		inet4 = mirrorBinding{bind: netip.IPv4Unspecified(), target: netip.AddrPortFrom(inet6Guest, port)}
 	case inet4Loopback.IsValid():
@@ -116,40 +153,66 @@ func (m *portMirror) reconcileLocked(port uint16) {
 	case inet6Loopback:
 		inet6 = mirrorBinding{bind: netip.IPv6Loopback(), target: netip.AddrPortFrom(netip.IPv6Loopback(), port), bridge: true}
 	}
-	m.applyLocked(mirrorKey{inet6: false, port: port}, inet4)
-	m.applyLocked(mirrorKey{inet6: true, port: port}, inet6)
+	m.applyLocked(mirrorKey{udp: udp, inet6: false, port: port}, inet4)
+	m.applyLocked(mirrorKey{udp: udp, inet6: true, port: port}, inet6)
 }
 
 func (m *portMirror) applyLocked(key mirrorKey, binding mirrorBinding) {
+	if !binding.bind.IsValid() {
+		delete(m.bindings, key)
+	} else {
+		m.bindings[key] = binding
+	}
 	current := m.hosts[key]
-	if current != nil && current.bind == binding.bind {
-		current.binding.Store(&binding)
+	if current != nil && binding.bind.IsValid() && current.rebind(binding) {
 		return
 	}
 	if current != nil {
-		current.listener.Close()
+		current.Close()
 		delete(m.hosts, key)
 	}
 	if !binding.bind.IsValid() {
 		return
 	}
+	var (
+		host mirrorHost
+		err  error
+	)
+	if key.udp {
+		host, err = m.listenUDP(key, binding)
+		if errors.Is(err, unix.EADDRINUSE) {
+			for _, outbound := range m.outbound {
+				if outbound.port == key.port {
+					outbound.socket.Close()
+				}
+			}
+		}
+	} else {
+		host, err = m.listenTCP(key, binding)
+	}
+	if err == nil {
+		m.hosts[key] = host
+	}
+}
+
+func (m *portMirror) listenTCP(key mirrorKey, binding mirrorBinding) (*tcpMirror, error) {
 	network := "tcp4"
 	if key.inet6 {
 		network = "tcp6"
 	}
 	listener, err := net.ListenTCP(network, net.TCPAddrFromAddrPort(netip.AddrPortFrom(binding.bind, key.port)))
 	if err != nil {
-		return
+		return nil, err
 	}
-	entry := &mirrorListener{listener: listener, bind: binding.bind}
+	entry := &tcpMirror{listener: listener}
 	entry.binding.Store(&binding)
-	m.hosts[key] = entry
 	m.workers.Go(func() {
 		m.loopAccept(entry)
 	})
+	return entry, nil
 }
 
-func (m *portMirror) loopAccept(entry *mirrorListener) {
+func (m *portMirror) loopAccept(entry *tcpMirror) {
 	for {
 		conn, err := entry.listener.AcceptTCP()
 		if err != nil {
@@ -182,7 +245,7 @@ func (m *portMirror) forward(conn *net.TCPConn, binding *mirrorBinding) {
 		conn.Close()
 		return
 	}
-	splice(m.stack.ctx, goConn, conn, nil)
+	spliceConnection(goConn, conn, nil)
 }
 
 func (m *portMirror) bridge(conn *net.TCPConn, target netip.AddrPort) {
@@ -200,22 +263,117 @@ func (m *portMirror) bridge(conn *net.TCPConn, target netip.AddrPort) {
 	if E.Errors(err, dupErr) != nil {
 		return
 	}
-	if m.stack.network.Bridge(target.Addr().Is6(), fd, target.Port()) != nil {
+	if m.stack.network.Bridge(false, target.Addr().Is6(), fd, target.Port()) != nil {
 		unix.Close(fd)
 	}
 }
 
-func (m *portMirror) hasHostListener(inet6 bool, port uint16) bool {
+func (m *portMirror) watchLocked() {
+	canary, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		return
+	}
+	m.canary = canary
+	generation := m.generation
+	m.workers.Go(func() {
+		var buffer [1]byte
+		for {
+			_, _, err := canary.ReadFromUDPAddrPort(buffer[:])
+			if errors.Is(err, net.ErrClosed) {
+				return
+			}
+			if err != nil {
+				m.recover(generation)
+				return
+			}
+		}
+	})
+}
+
+func (m *portMirror) recover(generation uint64) {
 	m.access.Lock()
 	defer m.access.Unlock()
-	return m.hosts[mirrorKey{inet6: inet6, port: port}] != nil
+	if m.closed || m.generation != generation {
+		return
+	}
+	m.generation++
+	if m.canary != nil {
+		m.canary.Close()
+		m.canary = nil
+	}
+	for key, host := range m.hosts {
+		host.Close()
+		delete(m.hosts, key)
+	}
+	for _, key := range slices.Collect(maps.Keys(m.bindings)) {
+		m.applyLocked(key, m.bindings[key])
+	}
+	m.watchLocked()
+}
+
+func (m *portMirror) listenOutbound(source netip.AddrPort) (*spliceSocket, bool, error) {
+	m.access.Lock()
+	defer m.access.Unlock()
+	host, isMirror := m.hosts[mirrorKey{udp: true, inet6: source.Addr().Is6(), port: source.Port()}].(*udpMirror)
+	if isMirror && host.source == source && !host.attached {
+		host.attached = true
+		return host.socket, true, nil
+	}
+	conn, err := net.ListenUDP(N.NetworkUDP, nil)
+	if err != nil {
+		return nil, false, err
+	}
+	err = conn.SetWriteBuffer(udpSendBuffer)
+	if err != nil {
+		conn.Close()
+		return nil, false, err
+	}
+	socket := &spliceSocket{conn: conn}
+	m.outbound[source] = udpOutbound{socket: socket, port: conn.LocalAddr().(*net.UDPAddr).AddrPort().Port()}
+	return socket, false, nil
+}
+
+func (m *portMirror) releaseOutbound(source netip.AddrPort, socket *spliceSocket) {
+	m.access.Lock()
+	defer m.access.Unlock()
+	keys := []mirrorKey{{udp: true, inet6: source.Addr().Is6(), port: source.Port()}}
+	outbound, loaded := m.outbound[source]
+	if loaded && outbound.socket == socket {
+		delete(m.outbound, source)
+		keys = append(keys, mirrorKey{udp: true, port: outbound.port}, mirrorKey{udp: true, inet6: true, port: outbound.port})
+	}
+	if m.closed {
+		return
+	}
+	host, isMirror := m.hosts[keys[0]].(*udpMirror)
+	switch {
+	case isMirror && host.socket == socket:
+		delete(m.hosts, keys[0])
+	case isMirror && host.source == source && !host.attached:
+		m.stack.stack.OpenUDPSession(source)
+	}
+	for _, key := range keys {
+		binding, wanted := m.bindings[key]
+		if wanted && m.hosts[key] == nil {
+			m.applyLocked(key, binding)
+		}
+	}
+}
+
+func (m *portMirror) hasHostListener(udp bool, inet6 bool, port uint16) bool {
+	m.access.Lock()
+	defer m.access.Unlock()
+	return m.hosts[mirrorKey{udp: udp, inet6: inet6, port: port}] != nil
 }
 
 func (m *portMirror) close() {
 	m.access.Lock()
 	m.closed = true
-	for _, entry := range m.hosts {
-		entry.listener.Close()
+	if m.canary != nil {
+		m.canary.Close()
+	}
+	for _, host := range m.hosts {
+		host.Close()
 	}
 	clear(m.hosts)
 	m.access.Unlock()

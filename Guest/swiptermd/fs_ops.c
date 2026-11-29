@@ -220,7 +220,15 @@ int fs_write_file_jailed(const char *guest_path, const uint8_t *data, size_t len
         return pfd;
 
     uint32_t rnd = 0;
-    (void)getrandom(&rnd, sizeof(rnd), 0);
+    ssize_t rnd_n;
+    do {
+        rnd_n = getrandom(&rnd, sizeof(rnd), 0);
+    } while (rnd_n < 0 && errno == EINTR);
+    if (rnd_n != (ssize_t)sizeof(rnd)) {
+        err = rnd_n < 0 ? -errno : -EIO;
+        close(pfd);
+        return err;
+    }
     char tmp_name[NAME_MAX + 1];
     if (snprintf(tmp_name, sizeof(tmp_name), ".%s.%08x", name, rnd) >= (int)sizeof(tmp_name)) {
         close(pfd);

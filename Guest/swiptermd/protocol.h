@@ -76,6 +76,7 @@ typedef enum swiptermd_stream_role {
     SWIPTERMD_STREAM_TCP_MIRROR = 9,
     SWIPTERMD_STREAM_CLIPBOARD_READ = 10,
     SWIPTERMD_STREAM_CLIPBOARD_WRITE = 11,
+    SWIPTERMD_STREAM_UDP_MIRROR = 12,
 } swiptermd_stream_role_t;
 
 enum {
@@ -111,6 +112,11 @@ enum {
 };
 
 enum {
+    SWIPTERMD_MIRROR_TCP = 6,
+    SWIPTERMD_MIRROR_UDP = 17,
+};
+
+enum {
     SWIPTERMD_MIRROR_ADDED = 1,
     SWIPTERMD_MIRROR_REMOVED = 2,
 };
@@ -131,6 +137,7 @@ typedef struct swiptermd_attach_hdr {
 
 typedef struct swiptermd_mirror_entry {
     uint8_t family;
+    uint8_t protocol;
     uint8_t action;
     uint16_t port;
     uint8_t addr[16];

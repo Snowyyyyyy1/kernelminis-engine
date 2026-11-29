@@ -112,7 +112,7 @@ void console_log(const char *format, ...) {
     int n = vsnprintf(msg, sizeof(msg), format, args);
     va_end(args);
     if (n > 0)
-        (void)write(fd, msg, (size_t)n < sizeof(msg) ? (size_t)n : sizeof(msg) - 1);
+        (void)write_all_blocking(fd, msg, (size_t)n < sizeof(msg) ? (size_t)n : sizeof(msg) - 1);
     close(fd);
 }
 
@@ -133,7 +133,7 @@ void redirect_stdio(int fd) {
 
 _Noreturn void child_exit_error(int fd, int32_t err) {
     int32_t wire = err < 0 ? err : -EIO;
-    (void)write(fd, &wire, sizeof(wire));
+    (void)write_all_blocking(fd, &wire, sizeof(wire));
     _exit(127);
 }
 
@@ -637,7 +637,7 @@ static void ctrl_flush_blocking(void) {
 static void on_stop_deadline(ev_node_t *node, uint32_t events) {
     (void)events;
     uint64_t expirations;
-    (void)read(node->fd, &expirations, sizeof(expirations));
+    while (read(node->fd, &expirations, sizeof(expirations)) > 0) {}
     g_daemon.shutdown_requested = true;
 }
 
@@ -944,12 +944,12 @@ static void on_data_accept(ev_node_t *node, uint32_t events) {
             close(cfd);
             continue;
         }
-        if (ah.role == SWIPTERMD_STREAM_TCP_MIRROR) {
+        if (ah.role == SWIPTERMD_STREAM_TCP_MIRROR || ah.role == SWIPTERMD_STREAM_UDP_MIRROR) {
             if (set_nonblock(cfd, true) < 0) {
                 close(cfd);
                 continue;
             }
-            sock_mirror_handle_incoming(cfd, ah.resource_id);
+            sock_mirror_handle_incoming(cfd, ah.role, ah.resource_id);
         } else {
             close(cfd);
         }

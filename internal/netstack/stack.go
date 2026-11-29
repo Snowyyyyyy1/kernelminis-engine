@@ -41,6 +41,7 @@ type Stack struct {
 	icmp           *ping.Port
 	dns            *dnsResolver
 	mirror         *portMirror
+	connection     *ConnectionManager
 	outboundAccess sync.Mutex
 	closed         bool
 	loops          sync.WaitGroup
@@ -67,6 +68,8 @@ func New() (*Stack, error) {
 		GatewayMAC:      gatewayMAC,
 		Inet6Prefix:     []netip.Prefix{inet6Prefix},
 	})
+	s.mirror = newPortMirror(s)
+	s.connection = &ConnectionManager{mirror: s.mirror}
 	s.stack, err = tun.NewGo(tun.StackOptions{
 		Context: ctx,
 		Tun:     s.tun,
@@ -87,13 +90,13 @@ func New() (*Stack, error) {
 		err = s.stack.Start()
 	}
 	if err != nil {
+		s.mirror.close()
 		s.tun.Close()
 		s.icmp.Close()
 		network.Close()
 		cancel()
 		return nil, E.Cause(err, "start network stack")
 	}
-	s.mirror = newPortMirror(s)
 	s.loops.Go(s.loopTransmit)
 	s.loops.Go(s.loopEvents)
 	return s, nil
@@ -101,10 +104,6 @@ func New() (*Stack, error) {
 
 func (s *Stack) Handle() uintptr {
 	return s.network.Handle()
-}
-
-func (s *Stack) ResetNetwork() {
-	s.stack.ResetNetwork()
 }
 
 func (s *Stack) Close() error {

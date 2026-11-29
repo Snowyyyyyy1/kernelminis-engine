@@ -117,6 +117,7 @@ void network_leave_guest(void);
 int guest_socket(int family, int type, int protocol);
 
 int cgroup_setup(void);
+int sock_addr_bind_events(void);
 int container_assemble(void);
 int container_enter(bool disk);
 int disk_procs_fd(void);
@@ -216,7 +217,7 @@ void cuse_handle_reply(uint16_t opcode, uint32_t req_id, const uint8_t *body, ui
 
 void sock_mirror_init(void);
 void sock_mirror_scan_now(void);
-void sock_mirror_handle_incoming(int vsock_fd, uint32_t resource_id);
+void sock_mirror_handle_incoming(int vsock_fd, uint32_t role, uint32_t resource_id);
 
 int clipboard_setup(void);
 void clipboard_shutdown(void);

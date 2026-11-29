@@ -181,6 +181,7 @@ void swipterm_network_push_listeners(swipterm_network *network, const swiptermd_
     for (size_t i = 0; i < count; i++) {
         swipterm_network_listener *listener = &network->listeners[network->listener_count++];
         listener->family = entries[i].family;
+        listener->protocol = entries[i].protocol;
         listener->action = entries[i].action;
         listener->port = entries[i].port;
         memcpy(listener->address, entries[i].addr, sizeof(listener->address));
@@ -207,7 +208,7 @@ size_t swipterm_network_take_listeners(swipterm_network *network, swipterm_netwo
     return count;
 }
 
-int swipterm_network_bridge(swipterm_network *network, bool inet6, int fd, uint16_t port) {
+int swipterm_network_bridge(swipterm_network *network, bool udp, bool inet6, int fd, uint16_t port) {
     pthread_rwlock_rdlock(&network->runtime_lock);
     if (!network->vsock) {
         pthread_rwlock_unlock(&network->runtime_lock);
@@ -216,7 +217,7 @@ int swipterm_network_bridge(swipterm_network *network, bool inet6, int fd, uint1
     pthread_mutex_lock(&network->state_lock);
     swiptermd_attach_hdr_t header = {
         .session_nonce = network->session_nonce,
-        .role = SWIPTERMD_STREAM_TCP_MIRROR,
+        .role = udp ? SWIPTERMD_STREAM_UDP_MIRROR : SWIPTERMD_STREAM_TCP_MIRROR,
         .resource_id = swiptermd_mirror_pack_resource_id(inet6 ? SWIPTERMD_MIRROR_AF_INET6 : SWIPTERMD_MIRROR_AF_INET, port),
     };
     pthread_mutex_unlock(&network->state_lock);

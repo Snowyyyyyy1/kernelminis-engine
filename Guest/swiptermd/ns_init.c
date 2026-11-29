@@ -415,8 +415,8 @@ static int container_init_entry(void *arg) {
     sigprocmask(SIG_SETMASK, &empty, NULL);
     signal(SIGPIPE, SIG_DFL);
 
-    if (a->hostname && a->hostname[0] != '\0')
-        (void)sethostname(a->hostname, strlen(a->hostname));
+    if (a->hostname && a->hostname[0] != '\0' && sethostname(a->hostname, strlen(a->hostname)) < 0)
+        boot_err_log("set hostname", -errno);
 
     int rc = container_enter(false);
     if (rc == 0 && (umount2("/run", MNT_DETACH) < 0 || chdir(GUEST_ROOT) < 0 ||
@@ -428,9 +428,9 @@ static int container_init_entry(void *arg) {
         child_exit_error(a->err_wr, rc);
 
     uint8_t ok = 1;
-    (void)write(a->ready_wr, &ok, 1);
+    (void)write_all_blocking(a->ready_wr, &ok, 1);
     close(a->ready_wr);
-    (void)read(a->go_rd, &ok, 1);
+    (void)read_all_blocking(a->go_rd, &ok, 1);
     close(a->go_rd);
 
     if (a->mode == SWIPTERMD_INIT_MANAGED) {
@@ -513,7 +513,8 @@ static void prepare_managed_root(void) {
     if (fstatat(g_daemon.root_fd, "etc/mtab", &st, AT_SYMLINK_NOFOLLOW) < 0) {
         int etc = fs_open_in_root("etc", O_PATH | O_DIRECTORY, 0);
         if (etc >= 0) {
-            (void)symlinkat("/proc/self/mounts", etc, "mtab");
+            if (symlinkat("/proc/self/mounts", etc, "mtab") < 0 && errno != EEXIST)
+                boot_err_log("create /etc/mtab", -errno);
             close(etc);
         }
     }
@@ -603,7 +604,7 @@ void ns_handle_start_init(uint32_t req_id, const uint8_t *body, uint32_t len) {
             g_daemon.container_cgroup_ns_fd = namespace_open(pid, "cgroup");
         }
         uint8_t go = 1;
-        (void)write(go_pipe[1], &go, 1);
+        (void)write_all_blocking(go_pipe[1], &go, 1);
         if (read(err_pipe[0], &child_err, sizeof(child_err)) == (ssize_t)sizeof(child_err) && child_err < 0) {
             rc = child_err;
         } else if (g_daemon.container_pid_ns_fd < 0 || g_daemon.container_mnt_ns_fd < 0 ||

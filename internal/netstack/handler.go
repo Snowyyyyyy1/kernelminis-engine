@@ -30,17 +30,32 @@ func (s *Stack) JudgeFlow(network uint8, source netip.AddrPort, destination neti
 		return tun.FlowVerdict{Action: tun.ActionAccept}
 	}
 	if address == inet4Gateway || address == inet6Gateway {
+		tcp := network == uint8(header.TCPProtocolNumber)
+		udp := network == uint8(header.UDPProtocolNumber)
 		if destination.Port() == dnsPort {
-			if network == uint8(header.UDPProtocolNumber) {
+			if udp {
 				return tun.FlowVerdict{Action: tun.ActionHijackDNS}
 			}
 			return tun.FlowVerdict{Action: tun.ActionAccept}
 		}
-		if network == uint8(header.TCPProtocolNumber) && !s.mirror.hasHostListener(address.Is6(), destination.Port()) {
+		if (tcp || udp) && !s.mirror.hasHostListener(udp, address.Is6(), destination.Port()) && (tcp || hostServesUDP(address.Is6(), destination.Port())) {
 			return tun.FlowVerdict{Action: tun.ActionAccept}
 		}
 	}
 	return tun.FlowVerdict{Action: tun.ActionReject}
+}
+
+func hostServesUDP(inet6 bool, port uint16) bool {
+	loopback := netip.AddrFrom4([4]byte{127, 0, 0, 1})
+	if inet6 {
+		loopback = netip.IPv6Loopback()
+	}
+	probe, err := net.ListenUDP(N.NetworkUDP, net.UDPAddrFromAddrPort(netip.AddrPortFrom(loopback, port)))
+	if err != nil {
+		return true
+	}
+	probe.Close()
+	return false
 }
 
 func (s *Stack) NewDNSPacket(payload []byte, source M.Socksaddr, destination M.Socksaddr, writer N.PacketWriter) {
@@ -78,9 +93,9 @@ func (s *Stack) NewConnectionEx(ctx context.Context, conn net.Conn, source M.Soc
 		}
 		destination.Addr = netip.IPv6Loopback()
 	}
-	newConnection(ctx, conn, destination, onClose)
+	s.connection.NewConnection(ctx, conn.(*tun.GoConn), destination, onClose)
 }
 
 func (s *Stack) NewPacketConnectionEx(ctx context.Context, conn N.PacketConn, source M.Socksaddr, destination M.Socksaddr, onClose N.CloseHandlerFunc) {
-	newPacketConnection(ctx, conn, destination, onClose)
+	s.connection.NewPacketConnection(conn.(*tun.UDPNatConn), source.AddrPort(), onClose)
 }

@@ -1,7 +1,6 @@
 import CSwiptermKit
 import Foundation
 import LibSwipterm
-import Network
 
 public final class LinuxRuntime: @unchecked Sendable {
     public struct Configuration: Sendable {
@@ -107,8 +106,6 @@ public final class LinuxRuntime: @unchecked Sendable {
     private let network: LibswiptermNetwork
     private let callbacks: RuntimeCallbacks
     private let stateCondition = NSCondition()
-    private var pathMonitor: NWPathMonitor?
-    private var networkPath: NWPath?
     private var registeredCommands: [Unmanaged<CommandBox>] = []
     private var registeredDevices: [Unmanaged<DeviceBox>] = []
     private var activeOperations = 0
@@ -121,20 +118,6 @@ public final class LinuxRuntime: @unchecked Sendable {
         self.handle = handle
         self.network = network
         self.callbacks = callbacks
-        let monitor = NWPathMonitor()
-        monitor.pathUpdateHandler = { [weak self] path in
-            guard let self else { return }
-            let previous = networkPath
-            networkPath = path
-            guard let previous,
-                  path.status != previous.status || path.availableInterfaces.first != previous.availableInterfaces.first
-            else { return }
-            try? withActiveHandle { _ in
-                self.network.resetNetwork()
-            }
-        }
-        monitor.start(queue: DispatchQueue(label: "SwiptermKit.PathMonitor"))
-        pathMonitor = monitor
     }
 
     deinit {
@@ -145,13 +128,11 @@ public final class LinuxRuntime: @unchecked Sendable {
             handle: handle,
             network: network,
             callbacks: callbacks,
-            monitor: pathMonitor,
             commands: registeredCommands,
             devices: registeredDevices
         ))
         DispatchQueue.global(qos: .utility).async {
             let state = teardown.value
-            state.monitor?.cancel()
             withExtendedLifetime(state.callbacks) {
                 swipterm_shutdown(state.handle)
             }
@@ -161,22 +142,19 @@ public final class LinuxRuntime: @unchecked Sendable {
     }
 
     public func shutdown() {
-        let state: (Bool, NWPathMonitor?) = stateCondition.withLock {
+        let first = stateCondition.withLock {
             if isShutDown {
                 while !isShutdownComplete {
                     stateCondition.wait()
                 }
-                return (false, nil)
+                return false
             }
             isShutDown = true
-            let monitor = pathMonitor
-            pathMonitor = nil
-            return (true, monitor)
+            return true
         }
-        guard state.0 else {
+        guard first else {
             return
         }
-        state.1?.cancel()
         swipterm_begin_shutdown(handle)
         let (commands, devices): ([Unmanaged<CommandBox>], [Unmanaged<DeviceBox>]) = stateCondition.withLock {
             while activeOperations > 0 {

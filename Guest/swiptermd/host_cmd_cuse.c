@@ -346,7 +346,16 @@ static void cmd_start(int cfd, const int guest_fds[3], const uint8_t *payload, u
     if (inv_id == 0)
         inv_id = g_next_inv_id++;
     uint64_t token = 0;
-    (void)getrandom(&token, sizeof(token), 0);
+    ssize_t token_n;
+    do {
+        token_n = getrandom(&token, sizeof(token), 0);
+    } while (token_n < 0 && errno == EINTR);
+    if (token_n != (ssize_t)sizeof(token)) {
+        for (int i = 0; i < 3; i++)
+            close(guest_fds[i]);
+        close(cfd);
+        return;
+    }
 
     static const uint32_t roles[3] = {
         SWIPTERMD_STREAM_CMD_IN,
