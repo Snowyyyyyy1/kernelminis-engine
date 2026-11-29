@@ -85,7 +85,6 @@ typedef struct {
     const char *root_path;
     const char *hostname;
     swipterm_callbacks callbacks;
-    const char *initramfs_path;
     swipterm_kernel_selection kernel;
     const char *kernel_release;
     swipterm_network *network;

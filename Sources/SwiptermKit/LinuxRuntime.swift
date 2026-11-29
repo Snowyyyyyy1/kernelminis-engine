@@ -256,9 +256,6 @@ public final class LinuxRuntime: @unchecked Sendable {
         callbacks: RuntimeCallbacks,
         network: LibswiptermNetwork
     ) throws -> UnsafeSendable<OpaquePointer> {
-        guard let initramfs = Bundle.module.url(forResource: "initramfs.cpio", withExtension: "gz") else {
-            throw LinuxError.ENOENT
-        }
         let selection: swipterm_kernel_selection
         let release: String?
         switch configuration.kernel {
@@ -272,20 +269,17 @@ public final class LinuxRuntime: @unchecked Sendable {
         var handle: OpaquePointer?
         var message: UnsafeMutablePointer<CChar>?
         let code = configuration.root.withUnsafeFileSystemRepresentation { root in
-            initramfs.withUnsafeFileSystemRepresentation { initramfsPath in
-                configuration.hostname.withCString { hostname in
-                    withOptionalCString(release) { release in
-                        var options = swipterm_options(
-                            root_path: root,
-                            hostname: hostname,
-                            callbacks: callbacks.makeTable(),
-                            initramfs_path: initramfsPath,
-                            kernel: selection,
-                            kernel_release: release,
-                            network: OpaquePointer(bitPattern: Int(network.handle()))
-                        )
-                        return swipterm_boot(&options, &handle, &message)
-                    }
+            configuration.hostname.withCString { hostname in
+                withOptionalCString(release) { release in
+                    var options = swipterm_options(
+                        root_path: root,
+                        hostname: hostname,
+                        callbacks: callbacks.makeTable(),
+                        kernel: selection,
+                        kernel_release: release,
+                        network: OpaquePointer(bitPattern: Int(network.handle()))
+                    )
+                    return swipterm_boot(&options, &handle, &message)
                 }
             }
         }

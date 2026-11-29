@@ -2,7 +2,9 @@ package main
 
 import (
 	"bytes"
+	"crypto/sha1"
 	"debug/buildinfo"
+	"encoding/hex"
 	"go/build"
 	"log"
 	"os"
@@ -17,6 +19,7 @@ import (
 	_ "github.com/sagernet/gomobile"
 	"github.com/sagernet/sing/common"
 	E "github.com/sagernet/sing/common/exceptions"
+	F "github.com/sagernet/sing/common/format"
 	"github.com/swipt-automation/SwiptermKit/internal/tool"
 
 	"golang.org/x/sync/errgroup"
@@ -107,7 +110,10 @@ var infoPlist = template.Must(template.New("Info.plist").Parse(`<?xml version="1
 `))
 
 func main() {
-	err := installGomobile()
+	err := prepareInputs()
+	if err == nil {
+		err = installGomobile()
+	}
 	if err == nil {
 		err = buildLibraries()
 	}
@@ -120,6 +126,27 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
+}
+
+func prepareInputs() error {
+	if err := tool.Run(exec.Command("python3", "Tools/gen_a64/generate.py")); err != nil {
+		return err
+	}
+	const initramfsPath = buildPath + "/initramfs.cpio.gz"
+	if _, err := os.Stat(initramfsPath); err != nil {
+		files, lsErr := tool.Output(exec.Command("git", "ls-files", "-s", "--", "Guest", "internal/cmd/build_guest", "internal/tool"))
+		if lsErr != nil {
+			return lsErr
+		}
+		hash := sha1.New()
+		hash.Write([]byte(F.ToString("blob ", len(files), "\x00", files)))
+		guestTag := "guest." + hex.EncodeToString(hash.Sum(nil))[:12]
+		if err := tool.Run(exec.Command("gh", "release", "download", guestTag, "--pattern", "initramfs.cpio.gz", "--dir", buildPath)); err != nil {
+			return E.Cause(err, "missing ", initramfsPath, " and download ", guestTag, " failed")
+		}
+	}
+	const initramfsAsm = ".section __DATA,__const\n.globl _swipterm_initramfs\n.balign 8\n_swipterm_initramfs:\n.incbin \"build/initramfs.cpio.gz\"\n.globl _swipterm_initramfs_end\n_swipterm_initramfs_end:\n"
+	return os.WriteFile(filepath.Join(buildPath, "initramfs.S"), []byte(initramfsAsm), 0o644)
 }
 
 func installGomobile() error {
@@ -192,7 +219,7 @@ func buildLibraries() error {
 		}
 		base := []string{
 			"-target", platform.target, "-mcpu=" + platform.cpu, "-isysroot", sdkPath, "-O3", "-g", "-fno-common",
-			"-IVMM/include/CSwiptermKit", "-IVMM/deps/zstd/lib", "-IVMM/deps/zstd/lib/common", "-IVMM/deps/xz/src/liblzma/api",
+			"-Ibuild", "-IVMM/include/CSwiptermKit", "-IVMM/deps/zstd/lib", "-IVMM/deps/zstd/lib/common", "-IVMM/deps/xz/src/liblzma/api",
 			"-DZSTD_LEGACY_SUPPORT=0", "-DXXH_NAMESPACE=swipterm_zstd_", statistics,
 		}
 		vmmFlags := append(slices.Clone(base), "-std=gnu2x", "-Wall", "-Wextra", "-Werror")
@@ -226,6 +253,15 @@ func buildLibraries() error {
 				})
 			}
 		}
+		initramfsObj := filepath.Join(buildPath, platform.sdk, "initramfs.o")
+		objects[index] = append(objects[index], initramfsObj)
+		target := platform.target
+		group.Go(func() error {
+			if err := os.MkdirAll(filepath.Dir(initramfsObj), 0o755); err != nil {
+				return err
+			}
+			return tool.Run(exec.Command(clang, "-target", target, "-isysroot", sdkPath, "-c", filepath.Join(buildPath, "initramfs.S"), "-o", initramfsObj))
+		})
 	}
 	err = group.Wait()
 	if err != nil {

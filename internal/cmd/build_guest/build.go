@@ -317,8 +317,10 @@ func (b *builder) buildInitramfs() error {
 		}
 		entries = append(entries, cpioEntry{name: entry.path, mode: entry.mode, data: data})
 	}
-	path := filepath.Join(buildPath, "initramfs.cpio.gz")
-	file, err := os.Create(path)
+	if err := os.MkdirAll(filepath.Dir(outputPath), 0o755); err != nil {
+		return err
+	}
+	file, err := os.Create(outputPath)
 	if err != nil {
 		return err
 	}
@@ -329,7 +331,7 @@ func (b *builder) buildInitramfs() error {
 	}
 	err = E.Errors(err, file.Close())
 	if err != nil {
-		os.Remove(path)
+		os.Remove(outputPath)
 	}
 	return err
 }

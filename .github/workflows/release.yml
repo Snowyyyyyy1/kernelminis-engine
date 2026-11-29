@@ -19,7 +19,63 @@ env:
   GH_TOKEN: ${{ github.token }}
 
 jobs:
+  resolve:
+    runs-on: ubuntu-24.04-arm
+    outputs:
+      version: ${{ steps.resolve.outputs.version }}
+      guest-tag: ${{ steps.resolve.outputs.guest-tag }}
+      guest-exists: ${{ steps.resolve.outputs.guest-exists }}
+      binary-tag: ${{ steps.resolve.outputs.binary-tag }}
+      binary-exists: ${{ steps.resolve.outputs.binary-exists }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Resolve Release
+        id: resolve
+        run: go run ./internal/cmd/release resolve "$VERSION"
+        env:
+          VERSION: ${{ inputs.version }}
+
+  guest:
+    needs: resolve
+    if: needs.resolve.outputs.guest-exists != 'true'
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 60
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Install Dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gcc clang make xz-utils
+
+      - name: Build Guest
+        run: go run ./internal/cmd/build_guest
+
+      - name: Publish Guest
+        run: |
+          gh release create "$GUEST_TAG" build/initramfs.cpio.gz --target "$GITHUB_SHA" \
+            --title "$GUEST_TAG" --notes "initramfs $(git rev-parse --short HEAD)" --prerelease
+        env:
+          GUEST_TAG: ${{ needs.resolve.outputs.guest-tag }}
+
   release:
+    needs:
+      - resolve
+      - guest
+    if: ${{ always() && needs.resolve.result == 'success' && (needs.guest.result == 'success' || needs.guest.result == 'skipped') }}
     runs-on: macos-26
     timeout-minutes: 60
     steps:
@@ -31,26 +87,21 @@ jobs:
         with:
           go-version-file: go.mod
 
-      - name: Check Guest Artifacts
-        run: go run ./internal/cmd/build_guest check
-
-      - name: Resolve Release
-        id: release
-        run: go run ./internal/cmd/release resolve "$VERSION"
-        env:
-          VERSION: ${{ inputs.version }}
-
       - name: Build Binary
-        if: steps.release.outputs.binary-exists != 'true'
-        run: go run ./internal/cmd/build_libswipterm
+        if: needs.resolve.outputs.binary-exists != 'true'
+        run: |
+          gh release download "$GUEST_TAG" --pattern initramfs.cpio.gz --dir build
+          go run ./internal/cmd/build_libswipterm
+        env:
+          GUEST_TAG: ${{ needs.resolve.outputs.guest-tag }}
 
       - name: Download Binary
-        if: steps.release.outputs.binary-exists == 'true'
+        if: needs.resolve.outputs.binary-exists == 'true'
         run: |
           gh release download "$BINARY_TAG" --pattern LibSwipterm.xcframework.zip --dir build
           ditto -x -k build/LibSwipterm.xcframework.zip Frameworks
         env:
-          BINARY_TAG: ${{ steps.release.outputs.binary-tag }}
+          BINARY_TAG: ${{ needs.resolve.outputs.binary-tag }}
 
       - name: Test Package
         run: |
@@ -59,12 +110,12 @@ jobs:
           xcodebuild build -quiet -scheme SwiptermKit -destination 'generic/platform=iOS Simulator' ARCHS=arm64
 
       - name: Publish Binary
-        if: steps.release.outputs.binary-exists != 'true'
+        if: needs.resolve.outputs.binary-exists != 'true'
         run: |
           gh release create "$BINARY_TAG" build/LibSwipterm.xcframework.zip --target "$GITHUB_SHA" \
             --title "$BINARY_TAG" --notes "LibSwipterm $(git rev-parse --short HEAD)" --prerelease
         env:
-          BINARY_TAG: ${{ steps.release.outputs.binary-tag }}
+          BINARY_TAG: ${{ needs.resolve.outputs.binary-tag }}
 
       - name: Publish
         run: |
@@ -79,5 +130,5 @@ jobs:
           gh release create "$VERSION" --verify-tag --title "$VERSION" \
             --notes "SwiptermKit $VERSION ($BINARY_TAG)"
         env:
-          VERSION: ${{ steps.release.outputs.version }}
-          BINARY_TAG: ${{ steps.release.outputs.binary-tag }}
+          VERSION: ${{ needs.resolve.outputs.version }}
+          BINARY_TAG: ${{ needs.resolve.outputs.binary-tag }}

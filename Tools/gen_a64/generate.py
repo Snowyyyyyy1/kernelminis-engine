@@ -695,7 +695,58 @@ def generate_sysreg_inc(aarchmrs_dir: pathlib.Path, out_path: pathlib.Path):
     return len(sysreg_defs), len(sysop_defs)
 
 
+AARCHMRS_URL = (
+    "https://developer.arm.com/-/cdn-downloads/permalink/"
+    "Exploration-Tools-OS-Machine-Readable-Data/AARCHMRS_BSD/"
+    "AARCHMRS_OPENSOURCE_A_profile_FAT-2025-12.tar.gz"
+)
+AARCHMRS_SHA256 = "4dc5da62a5c856d7b1086b895075f54807f821ea21a333049cb0f40f9479cecc"
+
+
+def ensure_aarchmrs() -> pathlib.Path:
+    if sys.platform == "darwin":
+        cache_base = pathlib.Path.home() / "Library/Caches"
+    else:
+        cache_base = pathlib.Path(os.environ.get("XDG_CACHE_HOME", pathlib.Path.home() / ".cache"))
+    cache_dir = cache_base / "swipterm-aarchmrs/2025-12"
+    if (cache_dir / "Instructions.json").is_file() and (cache_dir / "Registers.json").is_file():
+        return cache_dir
+
+    import hashlib
+    import shutil
+    import tarfile
+    import tempfile
+    import urllib.request
+
+    cache_dir.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=cache_dir.parent) as tmp:
+        tmp_path = pathlib.Path(tmp)
+        archive_path = tmp_path / "aarchmrs.tar.gz"
+        with urllib.request.urlopen(AARCHMRS_URL) as response, archive_path.open("wb") as out:
+            shutil.copyfileobj(response, out)
+        digest = hashlib.sha256(archive_path.read_bytes()).hexdigest()
+        if digest != AARCHMRS_SHA256:
+            raise RuntimeError(f"unexpected AARCHMRS sha256: {digest}")
+        extract_dir = tmp_path / "extract"
+        with tarfile.open(archive_path, "r:gz") as tar:
+            for member in tar.getmembers():
+                if member.name in ("Instructions.json", "Registers.json") and member.isfile():
+                    extract_dir.mkdir(parents=True, exist_ok=True)
+                    with tar.extractfile(member) as src, (extract_dir / member.name).open("wb") as dst:
+                        shutil.copyfileobj(src, dst)
+        if not (extract_dir / "Instructions.json").is_file() or not (extract_dir / "Registers.json").is_file():
+            raise RuntimeError("AARCHMRS archive missing Instructions.json or Registers.json")
+        if cache_dir.exists():
+            shutil.rmtree(cache_dir)
+        extract_dir.rename(cache_dir)
+    return cache_dir
+
+
 def main():
+    import hashlib
+
+    repo_root = pathlib.Path(__file__).resolve().parents[2]
+    default_out = str(repo_root / "build/generated")
     parser = argparse.ArgumentParser(description="Generate A64 decode and sysreg tables from AARCHMRS")
     parser.add_argument(
         "aarchmrs",
@@ -705,23 +756,47 @@ def main():
     )
     parser.add_argument(
         "--out-dir",
-        default=str(pathlib.Path(__file__).resolve().parents[2] / "VMM/cpu/generated"),
+        default=default_out,
         help="Output directory for generated .inc files",
     )
     parser.add_argument(
         "--tool-dir",
-        default=str(pathlib.Path(__file__).resolve().parents[1] / "a64_check/generated"),
+        default=default_out,
         help="Output directory for the tables used by Tools/a64_check",
     )
     args = parser.parse_args()
-    if not args.aarchmrs:
-        parser.error("aarchmrs path argument or AARCHMRS_DIR environment variable is required")
-    aarchmrs_dir = pathlib.Path(args.aarchmrs)
     out_dir = pathlib.Path(args.out_dir)
+    tool_dir = pathlib.Path(args.tool_dir)
+
+    script_dir = pathlib.Path(__file__).resolve().parent
+    stamp_hash = hashlib.sha256()
+    for script_name in ("generate.py", "passthrough.py"):
+        stamp_hash.update((script_dir / script_name).read_bytes())
+    stamp_hash.update(AARCHMRS_SHA256.encode())
+    expected_stamp = stamp_hash.hexdigest()
+    stamp_file = out_dir / ".stamp"
+    expected_outputs = [
+        out_dir / "a64_decode.inc",
+        out_dir / "a64_passthrough.inc",
+        out_dir / "a64_passthrough_code.inc",
+        out_dir / "a64_passthrough_offsets.inc",
+        out_dir / "a64_sysreg_gen.inc",
+        tool_dir / "a64_leaves.inc",
+    ]
+    if (
+        not args.aarchmrs
+        and stamp_file.is_file()
+        and stamp_file.read_text().strip() == expected_stamp
+        and all(p.is_file() for p in expected_outputs)
+    ):
+        return
+
+    aarchmrs_dir = pathlib.Path(args.aarchmrs) if args.aarchmrs else ensure_aarchmrs()
+    out_dir.mkdir(parents=True, exist_ok=True)
+    tool_dir.mkdir(parents=True, exist_ok=True)
 
     entries, full = load_instructions(aarchmrs_dir)
     n_insns, n_ops = generate_decode_inc(entries, out_dir / "a64_decode.inc")
-    tool_dir = pathlib.Path(args.tool_dir)
     generate_leaves_inc(entries, tool_dir / "a64_leaves.inc")
     pt = passthrough.Passthrough(entries, full)
     (out_dir / "a64_passthrough.inc").write_text(pt.emit_table(emit_tree), encoding="utf-8")
@@ -730,6 +805,8 @@ def main():
     for name in pt.uncovered:
         print(f"no passthrough encoding for {name}", file=sys.stderr)
     n_sysregs, n_sysops = generate_sysreg_inc(aarchmrs_dir, out_dir / "a64_sysreg_gen.inc")
+    if not args.aarchmrs:
+        stamp_file.write_text(expected_stamp + "\n", encoding="utf-8")
     print(f"Generated {n_insns} AARCHMRS encodings -> {n_ops} decode ops, {n_sysregs} sysregs, {n_sysops} sysops, "
           f"{sum(1 for i, s in enumerate(pt.stubs) if s and s[0] == i)} passthrough encodings in {len(pt.leaves)} groups")
 

@@ -22,17 +22,21 @@ import (
 	"github.com/swipt-automation/SwiptermKit/internal/tool"
 )
 
-const manifestPath = "Package.swift"
+const (
+	manifestPath  = "Package.swift"
+	frameworkName = "LibSwipterm"
+)
 
 var (
-	binaryInputs = []string{
-		"VMM", "Guest/swiptermd/protocol.h", "Guest/swiptermd/wire_format.h", "go.mod", "go.sum", "internal", "libswipterm",
-		":(exclude)internal/cmd/build_guest", ":(exclude)internal/cmd/release",
-		":(exclude)internal/tool",
+	guestInputs = []string{
+		"Guest", "internal/cmd/build_guest", "internal/tool",
 	}
-	binaryFrameworks = []string{"LibSwipterm"}
-	versionPattern   = regexp.MustCompile(`^(\d+)\.(\d+)\.(\d+)$`)
-	errUsage         = E.New("usage: release resolve [VERSION] | release manifest [-repository OWNER/NAME -binary-tag BINARY_TAG]")
+	binaryInputs = []string{
+		"VMM", "Tools/gen_a64", "Guest", "go.mod", "go.sum", "internal", "libswipterm",
+		":(exclude)internal/cmd/release",
+	}
+	versionPattern = regexp.MustCompile(`^(\d+)\.(\d+)\.(\d+)$`)
+	errUsage       = E.New("usage: release resolve [VERSION] | release manifest [-repository OWNER/NAME -binary-tag BINARY_TAG]")
 )
 
 type version [3]int64
@@ -100,6 +104,7 @@ func resolve(arguments []string) error {
 		name   string
 		inputs []string
 	}{
+		{"guest", guestInputs},
 		{"binary", binaryInputs},
 	} {
 		files, err := tool.Output(exec.Command("git", append([]string{"ls-files", "-s", "--"}, artifact.inputs...)...))
@@ -185,38 +190,29 @@ func manifest(arguments []string) error {
 	if err != nil {
 		return err
 	}
-	for _, release := range []struct {
-		tag        string
-		frameworks []string
-	}{
-		{*binaryTag, binaryFrameworks},
-	} {
-		for _, name := range release.frameworks {
-			frameworkPath := "Frameworks/" + name + ".xcframework"
-			location := regexp.MustCompile(`(?m)^([ \t]*)(?:path: "` + regexp.QuoteMeta(frameworkPath) + `"|url: "[^"\n]*/` +
-				regexp.QuoteMeta(name) + `\.xcframework\.zip",\n[ \t]*checksum: "[^"\n]*")$`)
-			if len(location.FindAllIndex(content, -1)) != 1 {
-				return E.New(manifestPath, " must declare the ", name, " binary target by exactly one path or url and checksum")
-			}
-			replacement := `${1}path: "` + frameworkPath + `"`
-			if *repository != "" {
-				archive, err := os.Open("build/" + name + ".xcframework.zip")
-				if err != nil {
-					return err
-				}
-				hash := sha256.New()
-				_, err = io.Copy(hash, archive)
-				archive.Close()
-				if err != nil {
-					return err
-				}
-				replacement = F.ToString(
-					`${1}url: "https://github.com/`, *repository, "/releases/download/", release.tag, "/", name, `.xcframework.zip",`, "\n",
-					`${1}checksum: "`, hex.EncodeToString(hash.Sum(nil)), `"`,
-				)
-			}
-			content = location.ReplaceAll(content, []byte(replacement))
-		}
+	frameworkPath := "Frameworks/" + frameworkName + ".xcframework"
+	location := regexp.MustCompile(`(?m)^([ \t]*)(?:path: "` + regexp.QuoteMeta(frameworkPath) + `"|url: "[^"\n]*/` +
+		regexp.QuoteMeta(frameworkName) + `\.xcframework\.zip",\n[ \t]*checksum: "[^"\n]*")$`)
+	if len(location.FindAllIndex(content, -1)) != 1 {
+		return E.New(manifestPath, " must declare the ", frameworkName, " binary target by exactly one path or url and checksum")
 	}
+	replacement := `${1}path: "` + frameworkPath + `"`
+	if *repository != "" {
+		archive, err := os.Open("build/" + frameworkName + ".xcframework.zip")
+		if err != nil {
+			return err
+		}
+		hash := sha256.New()
+		_, err = io.Copy(hash, archive)
+		archive.Close()
+		if err != nil {
+			return err
+		}
+		replacement = F.ToString(
+			`${1}url: "https://github.com/`, *repository, "/releases/download/", *binaryTag, "/", frameworkName, `.xcframework.zip",`, "\n",
+			`${1}checksum: "`, hex.EncodeToString(hash.Sum(nil)), `"`,
+		)
+	}
+	content = location.ReplaceAll(content, []byte(replacement))
 	return os.WriteFile(manifestPath, content, 0o644)
 }

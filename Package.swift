@@ -25,10 +25,7 @@ let package = Package(
         ),
         .target(
             name: "SwiptermKit",
-            dependencies: ["CSwiptermKit", "LibSwipterm"],
-            resources: [
-                .copy("Resources/initramfs.cpio.gz"),
-            ]
+            dependencies: ["CSwiptermKit", "LibSwipterm"]
         ),
     ]
 )

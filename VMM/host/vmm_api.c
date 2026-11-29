@@ -1890,97 +1890,45 @@ static void raise_open_file_limit(void) {
     }
 }
 
-typedef struct initramfs_cache {
-    char *path;
-    dev_t dev;
-    ino_t ino;
-    off_t size;
-    struct timespec mtime;
-    uint8_t digest[CC_SHA256_DIGEST_LENGTH];
-    uint8_t *data;
-    size_t data_size;
-} initramfs_cache_t;
+extern const uint8_t swipterm_initramfs[];
+extern const uint8_t swipterm_initramfs_end[];
 
-static pthread_mutex_t g_initramfs_lock = PTHREAD_MUTEX_INITIALIZER;
-static initramfs_cache_t g_initramfs;
+static pthread_once_t g_initramfs_once = PTHREAD_ONCE_INIT;
+static int g_initramfs_rc;
+static uint8_t g_initramfs_digest[CC_SHA256_DIGEST_LENGTH];
+static uint8_t *g_initramfs_data;
+static size_t g_initramfs_size;
 
-static bool initramfs_cache_matches(const char *path, const struct stat *st) {
-    return g_initramfs.path && strcmp(g_initramfs.path, path) == 0 && g_initramfs.dev == st->st_dev &&
-           g_initramfs.ino == st->st_ino && g_initramfs.size == st->st_size &&
-           g_initramfs.mtime.tv_sec == st->st_mtimespec.tv_sec &&
-           g_initramfs.mtime.tv_nsec == st->st_mtimespec.tv_nsec;
+static void initramfs_load_once(void) {
+    size_t raw_size = (size_t)(swipterm_initramfs_end - swipterm_initramfs);
+    CC_SHA256(swipterm_initramfs, (CC_LONG)raw_size, g_initramfs_digest);
+    int rc = swipterm_decompress(swipterm_initramfs, raw_size, 512U << 20, &g_initramfs_data, &g_initramfs_size);
+    if (rc < 0) {
+        g_initramfs_rc = rc == -ENOMEM ? -LINUX_ENOMEM : -LINUX_EIO;
+    }
 }
 
-static int initramfs_refresh(const char *path, const struct stat *st) {
-    int fd = open(path, O_RDONLY | O_CLOEXEC);
-    if (fd < 0) {
-        return errno == ENOENT ? -LINUX_ENOENT : -LINUX_EIO;
+static int initramfs_get(uint8_t digest[CC_SHA256_DIGEST_LENGTH], const uint8_t *modules, size_t modules_size,
+                         uint8_t **initrd_out, size_t *initrd_size_out) {
+    pthread_once(&g_initramfs_once, initramfs_load_once);
+    if (g_initramfs_rc < 0) {
+        return g_initramfs_rc;
     }
-    size_t size = (size_t)st->st_size;
-    uint8_t *file = malloc(size > 0 ? size : 1);
-    size_t done = 0;
-    while (file && done < size) {
-        ssize_t n = read(fd, file + done, size - done);
-        if (n < 0 && errno == EINTR) {
-            continue;
-        }
-        if (n <= 0) {
-            break;
-        }
-        done += (size_t)n;
-    }
-    close(fd);
-    if (!file || done != size) {
-        free(file);
-        return file ? -LINUX_EIO : -LINUX_ENOMEM;
-    }
-    initramfs_cache_t next = {
-        .dev = st->st_dev,
-        .ino = st->st_ino,
-        .size = st->st_size,
-        .mtime = st->st_mtimespec,
-    };
-    CC_SHA256(file, (CC_LONG)size, next.digest);
-    int rc = swipterm_decompress(file, size, 512U << 20, &next.data, &next.data_size);
-    free(file);
-    next.path = rc == 0 ? strdup(path) : NULL;
-    if (rc < 0 || !next.path) {
-        free(next.data);
-        return rc == -ENOMEM || rc == 0 ? -LINUX_ENOMEM : -LINUX_EIO;
-    }
-    free(g_initramfs.path);
-    free(g_initramfs.data);
-    g_initramfs = next;
-    return 0;
-}
-
-static int initramfs_get(const char *path, uint8_t digest[CC_SHA256_DIGEST_LENGTH],
-                         const uint8_t *modules, size_t modules_size, uint8_t **initrd_out, size_t *initrd_size_out) {
-    struct stat st;
-    if (stat(path, &st) != 0) {
-        return errno == ENOENT ? -LINUX_ENOENT : -LINUX_EIO;
-    }
-    pthread_mutex_lock(&g_initramfs_lock);
-    int rc = initramfs_cache_matches(path, &st) ? 0 : initramfs_refresh(path, &st);
-    if (rc == 0) {
-        memcpy(digest, g_initramfs.digest, CC_SHA256_DIGEST_LENGTH);
-    }
-    if (rc == 0 && initrd_out) {
-        size_t aligned = (g_initramfs.data_size + 3U) & ~(size_t)3U;
+    memcpy(digest, g_initramfs_digest, CC_SHA256_DIGEST_LENGTH);
+    if (initrd_out) {
+        size_t aligned = (g_initramfs_size + 3U) & ~(size_t)3U;
         uint8_t *initrd = calloc(1, aligned + modules_size);
-        if (initrd) {
-            memcpy(initrd, g_initramfs.data, g_initramfs.data_size);
-            if (modules_size > 0) {
-                memcpy(initrd + aligned, modules, modules_size);
-            }
-            *initrd_out = initrd;
-            *initrd_size_out = aligned + modules_size;
-        } else {
-            rc = -LINUX_ENOMEM;
+        if (!initrd) {
+            return -LINUX_ENOMEM;
         }
+        memcpy(initrd, g_initramfs_data, g_initramfs_size);
+        if (modules_size > 0) {
+            memcpy(initrd + aligned, modules, modules_size);
+        }
+        *initrd_out = initrd;
+        *initrd_size_out = aligned + modules_size;
     }
-    pthread_mutex_unlock(&g_initramfs_lock);
-    return rc;
+    return 0;
 }
 
 static void compute_snapshot_key(const uint8_t initramfs_digest[CC_SHA256_DIGEST_LENGTH], const boot_plan_t *plan,
@@ -2137,7 +2085,7 @@ static void discard_machine(swipterm_runtime *rt) {
 static int boot_machine(swipterm_runtime *rt, const swipterm_options *options, boot_plan_t *plan,
                         const char *disk_path, const char *cmdline) {
     uint8_t initramfs_digest[CC_SHA256_DIGEST_LENGTH];
-    int rc = initramfs_get(options->initramfs_path, initramfs_digest, NULL, 0, NULL, NULL);
+    int rc = initramfs_get(initramfs_digest, NULL, 0, NULL, NULL);
     if (rc < 0) {
         return rc;
     }
@@ -2180,8 +2128,7 @@ static int boot_machine(swipterm_runtime *rt, const swipterm_options *options, b
             }
             uint8_t *initrd = NULL;
             size_t initrd_size = 0;
-            rc = initramfs_get(options->initramfs_path, initramfs_digest, modules, modules_size, &initrd,
-                               &initrd_size);
+            rc = initramfs_get(initramfs_digest, modules, modules_size, &initrd, &initrd_size);
             free(modules);
             if (rc < 0) {
                 free(kernel);
@@ -2240,7 +2187,7 @@ int swipterm_boot(const swipterm_options *options, swipterm_runtime **runtime_ou
     if (error_message) {
         *error_message = NULL;
     }
-    if (!options || !options->root_path || !options->initramfs_path || !options->network || !runtime_out ||
+    if (!options || !options->root_path || !options->network || !runtime_out ||
         (options->kernel != SWIPTERM_KERNEL_INSTALLED && options->kernel != SWIPTERM_KERNEL_RELEASE) ||
         (options->kernel == SWIPTERM_KERNEL_RELEASE && (!options->kernel_release || !options->kernel_release[0]))) {
         return -LINUX_EINVAL;
