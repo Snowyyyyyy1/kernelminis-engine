@@ -197,7 +197,14 @@ struct vcpu {
     bool main_guest;
 };
 
+typedef struct cpu_host_profile {
+    uint32_t pool_slots;
+    uint32_t jit_region_max;
+    uint64_t host_reserve;
+} cpu_host_profile_t;
+
 void vcpu_update_counter_bases(vcpu_t *cpu);
+const cpu_host_profile_t *cpu_host_profile(void);
 size_t cpu_jit_footprint(void);
 
 #endif

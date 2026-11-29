@@ -3,6 +3,19 @@
 #include <sched.h>
 #include <stdlib.h>
 #include <sys/mman.h>
+#include <sys/sysctl.h>
+
+const cpu_host_profile_t *cpu_host_profile(void) {
+    static const cpu_host_profile_t profiles[] = {
+        {.pool_slots = 2048, .jit_region_max = 32U << 20, .host_reserve = 288ULL << 20},
+        {.pool_slots = 4096, .jit_region_max = 64U << 20, .host_reserve = 384ULL << 20},
+        {.pool_slots = POOL_SLOTS_MAX, .jit_region_max = 128U << 20, .host_reserve = 480ULL << 20},
+    };
+    uint64_t memsize = 0;
+    size_t len = sizeof(memsize);
+    (void)sysctlbyname("hw.memsize", &memsize, &len, NULL, 0);
+    return &profiles[memsize <= 3ULL << 30 ? 0 : memsize <= 4ULL << 30 ? 1 : 2];
+}
 
 static ir_page_t *pool_page(const cpu_pool_t *pool, uint32_t slot) {
     return (ir_page_t *)(pool->base + ((size_t)slot << POOL_SLOT_SHIFT));
@@ -23,14 +36,15 @@ static cpu_pool_t *pool_create(vmm_machine_t *vm) {
     }
     memset(pool, 0, sizeof(*pool));
     pool->vm = vm;
-    pool->map_bytes = (size_t)(POOL_SLOTS + 1U) << POOL_SLOT_SHIFT;
+    pool->slots = cpu_host_profile()->pool_slots;
+    pool->map_bytes = (size_t)(pool->slots + 1U) << POOL_SLOT_SHIFT;
     pool->map = mmap(NULL, pool->map_bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
     if (pool->map == MAP_FAILED) {
         abort();
     }
     pool->base = (uint8_t *)(((uintptr_t)pool->map + POOL_SLOT_BYTES - 1U) & ~(uintptr_t)(POOL_SLOT_BYTES - 1U));
-    for (uint32_t i = 0; i < POOL_SLOTS; ++i) {
-        pool->slot_link[i] = i + 1U < POOL_SLOTS ? i + 1U : POOL_NONE;
+    for (uint32_t i = 0; i < pool->slots; ++i) {
+        pool->slot_link[i] = i + 1U < pool->slots ? i + 1U : POOL_NONE;
     }
     pool->retire_head = POOL_NONE;
     pool->retire_tail = POOL_NONE;
@@ -222,9 +236,9 @@ void cpu_pool_trim(cpu_pool_t *pool, const vcpu_t *self) {
 static void pool_evict(cpu_pool_t *pool) {
     uint32_t prev_tail = pool->retire_tail;
     uint32_t count = 0;
-    for (uint32_t scanned = 0; scanned < 2U * POOL_SLOTS && count < POOL_EVICT_BATCH; ++scanned) {
+    for (uint32_t scanned = 0; scanned < 2U * pool->slots && count < POOL_EVICT_BATCH; ++scanned) {
         uint32_t slot = pool->clock;
-        pool->clock = slot + 1U < POOL_SLOTS ? slot + 1U : 0;
+        pool->clock = slot + 1U < pool->slots ? slot + 1U : 0;
         if (!pool->slot_live[slot]) {
             continue;
         }

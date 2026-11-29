@@ -133,7 +133,7 @@ enum : uint32_t {
 };
 
 enum : uint32_t {
-    POOL_SLOTS = 6144,
+    POOL_SLOTS_MAX = 6144,
     POOL_BUCKETS = 4096,
     POOL_SLOT_SHIFT = 16,
     POOL_SLOT_BYTES = 1U << POOL_SLOT_SHIFT,
@@ -296,6 +296,7 @@ typedef struct cpu_qs {
 typedef struct cpu_pool {
     alignas(128) _Atomic uint64_t epoch;
     alignas(128) os_unfair_lock lock;
+    uint32_t slots;
     uint32_t free_head;
     uint32_t clock;
     uint32_t retire_head;
@@ -307,11 +308,11 @@ typedef struct cpu_pool {
     vmm_machine_t *vm;
     _Atomic uint32_t *pfn_gen;
     uint64_t pfn_count;
-    uint32_t slot_gen[POOL_SLOTS];
-    uint32_t slot_link[POOL_SLOTS];
-    uint64_t slot_retire[POOL_SLOTS];
-    bool slot_live[POOL_SLOTS];
-    bool slot_reusable[POOL_SLOTS];
+    uint32_t slot_gen[POOL_SLOTS_MAX];
+    uint32_t slot_link[POOL_SLOTS_MAX];
+    uint64_t slot_retire[POOL_SLOTS_MAX];
+    bool slot_live[POOL_SLOTS_MAX];
+    bool slot_reusable[POOL_SLOTS_MAX];
     uint32_t heads[POOL_BUCKETS];
     cpu_qs_t qs[VMM_MAX_VCPUS];
     cpu_jit_pool_t jit;

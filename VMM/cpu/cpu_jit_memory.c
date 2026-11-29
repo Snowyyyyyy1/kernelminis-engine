@@ -19,7 +19,6 @@
 #include <unistd.h>
 
 enum : uint32_t {
-    JIT_REGION_MAX = 128U << 20,
     JIT_REGION_MIN = 16U << 20,
     JIT_PAGE_SIZE = 16U << 10,
     JIT_PROBE_STEP = 1U << 20,
@@ -110,7 +109,7 @@ static uintptr_t jit_reserve_va_locked(void) {
         return jit_region.reserved;
     }
     uintptr_t start = (jit_image_end() + JIT_PROBE_STEP - 1) & ~(uintptr_t)(JIT_PROBE_STEP - 1);
-    for (uint32_t size = JIT_REGION_MAX; size >= JIT_REGION_MIN; size /= 2) {
+    for (uint32_t size = cpu_host_profile()->jit_region_max; size >= JIT_REGION_MIN; size /= 2) {
         for (uintptr_t probe = start; start != 0 && jit_in_window(probe, size); probe += JIT_PROBE_STEP) {
             vm_address_t address = probe;
             if (vm_allocate(mach_task_self(), &address, size, VM_FLAGS_FIXED) != KERN_SUCCESS) {
@@ -142,7 +141,7 @@ void cpu_jit_reserve(void) {
 static uintptr_t jit_reserve(char **error_message) {
     uintptr_t start = (jit_image_end() + JIT_PROBE_STEP - 1) & ~(uintptr_t)(JIT_PROBE_STEP - 1);
     int last_errno = 0;
-    for (uint32_t size = JIT_REGION_MAX; size >= JIT_REGION_MIN && last_errno == 0; size /= 2) {
+    for (uint32_t size = cpu_host_profile()->jit_region_max; size >= JIT_REGION_MIN && last_errno == 0; size /= 2) {
         for (uintptr_t hint = start; start != 0 && jit_in_window(hint, size); hint += JIT_PROBE_STEP) {
             void *address = mmap((void *)hint, size, PROT_READ | PROT_WRITE | PROT_EXEC,
                                  MAP_PRIVATE | MAP_ANON | MAP_JIT, -1, 0);
@@ -284,7 +283,9 @@ static bool jit_prepare_region(char **error_message) {
     }
 #endif
     if (ok) {
-        (void)mlock((void *)rw, size);
+        if (__builtin_available(iOS 26.0, *)) {
+            (void)mlock((void *)rw, size);
+        }
         ok = jit_probe((uint8_t *)rx, (uint8_t *)rw, error_message);
     }
     if (!ok) {
@@ -321,9 +322,10 @@ size_t cpu_jit_footprint(void) {
     if (!atomic_load_explicit(&jit_region.available, memory_order_relaxed)) {
         return 0;
     }
-    return JIT_REGION_MAX +
-           (size_t)(JIT_REGION_MAX / JIT_BLOCK_BYTES) * (sizeof(cpu_jit_block_t) + sizeof(cpu_jit_patch_t)) +
-           (size_t)(JIT_REGION_MAX / JIT_BUCKET_BYTES) * 2U * sizeof(uint32_t);
+    uint32_t region = cpu_host_profile()->jit_region_max;
+    return region +
+           (size_t)(region / JIT_BLOCK_BYTES) * (sizeof(cpu_jit_block_t) + sizeof(cpu_jit_patch_t)) +
+           (size_t)(region / JIT_BUCKET_BYTES) * 2U * sizeof(uint32_t);
 }
 
 bool swipterm_jit_is_prepared(void) {
