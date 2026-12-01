@@ -203,8 +203,17 @@ typedef struct cpu_host_profile {
     uint64_t host_reserve;
 } cpu_host_profile_t;
 
+typedef struct cpu_pa_range {
+    uint64_t start;
+    uint64_t end;
+} cpu_pa_range_t;
+
+struct cpu_pool;
+
 void vcpu_update_counter_bases(vcpu_t *cpu);
 const cpu_host_profile_t *cpu_host_profile(void);
 size_t cpu_jit_footprint(void);
+void cpu_pool_retire_ranges(struct cpu_pool *pool, const cpu_pa_range_t *ranges, size_t count);
+void cpu_pool_reclaim(struct cpu_pool *pool, bool aggressive);
 
 #endif

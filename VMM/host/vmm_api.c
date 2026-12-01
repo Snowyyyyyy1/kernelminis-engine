@@ -6,6 +6,7 @@
 #include "../board/machine.h"
 
 #include <CommonCrypto/CommonDigest.h>
+#include <dispatch/dispatch.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
@@ -36,6 +37,10 @@ enum {
     SHUTDOWN_TIMEOUT_SEC = 30,
     STOP_REPORT_TIMEOUT_SEC = 1,
     SUSPEND_SYNC_TIMEOUT_SEC = 3,
+    RECLAIM_POLL_INTERVAL_SEC = 10,
+    RECLAIM_WINDOW_INTERVALS = 12,
+    RECLAIM_BUSY_THRESHOLD_PER_MILLE = 5,
+    RECLAIM_RPC_TIMEOUT_SEC = 10,
     MAX_DEV_READ_CHUNK = 1024 * 1024,
     FS_READ_CHUNK_SIZE = 1024 * 1024,
     FS_WRITE_CHUNK_SIZE = 4 * 1024 * 1024,
@@ -362,7 +367,28 @@ struct swipterm_runtime {
     swipterm_invocation *invocations;
     device_entry_t *devices;
     device_file_entry_t *device_files;
+
+    dispatch_queue_t reclaim_queue;
+    dispatch_source_t reclaim_timer;
+    dispatch_source_t pressure_source;
+    _Atomic uint64_t reclaim_dirty_gen;
+    _Atomic bool reclaim_arm_queued;
+    _Atomic bool reclaim_urgent_queued;
+    bool reclaim_stopped;
+    bool reclaim_timer_active;
+    bool reclaim_reset_compact;
+    bool reclaim_have_sample;
+    uint64_t reclaim_prev_wall_ns;
+    uint64_t reclaim_prev_vcpu_ns;
+    uint64_t reclaim_busy_win[RECLAIM_WINDOW_INTERVALS];
+    uint64_t reclaim_total_win[RECLAIM_WINDOW_INTERVALS];
+    uint64_t reclaim_win_busy;
+    uint64_t reclaim_win_total;
+    size_t reclaim_win_idx;
+    size_t reclaim_win_count;
 };
+
+static void reclaim_mark_dirty(swipterm_runtime *rt);
 
 static bool guest_has_capability(swipterm_runtime *rt, uint32_t capability) {
     pthread_mutex_lock(&rt->state_lock);
@@ -372,8 +398,13 @@ static bool guest_has_capability(swipterm_runtime *rt, uint32_t capability) {
 }
 
 static void resolve_ready(swipterm_runtime *rt, int status) {
-    if (!atomic_load(&rt->booting) && !atomic_exchange(&rt->ready_resolved, true) && rt->callbacks.ready) {
-        rt->callbacks.ready(rt->callbacks.context, status);
+    if (!atomic_load(&rt->booting) && !atomic_exchange(&rt->ready_resolved, true)) {
+        if (status >= 0) {
+            reclaim_mark_dirty(rt);
+        }
+        if (rt->callbacks.ready) {
+            rt->callbacks.ready(rt->callbacks.context, status);
+        }
     }
 }
 
@@ -1846,6 +1877,237 @@ static void vmm_on_halt(void *ctx) {
     }
 }
 
+static void reclaim_reset_tracker(swipterm_runtime *rt) {
+    rt->reclaim_have_sample = false;
+    rt->reclaim_prev_wall_ns = 0;
+    rt->reclaim_prev_vcpu_ns = 0;
+    memset(rt->reclaim_busy_win, 0, sizeof(rt->reclaim_busy_win));
+    memset(rt->reclaim_total_win, 0, sizeof(rt->reclaim_total_win));
+    rt->reclaim_win_busy = 0;
+    rt->reclaim_win_total = 0;
+    rt->reclaim_win_idx = 0;
+    rt->reclaim_win_count = 0;
+}
+
+static int reclaim_execute_on_queue(swipterm_runtime *rt, bool aggressive) {
+    if (!rt->vm || rt->reclaim_stopped || atomic_load(&rt->shutting_down) ||
+        atomic_load_explicit(&rt->vm->suspended, memory_order_acquire)) {
+        return 0;
+    }
+
+    int status = 0;
+    if (guest_has_capability(rt, SWIPTERMD_CAP_RECLAIM)) {
+        uint32_t flags = aggressive ? SWIPTERMD_RECLAIM_AGGRESSIVE : 0;
+        if (rt->reclaim_reset_compact) {
+            flags |= SWIPTERMD_RECLAIM_RESET_COMPACT;
+            rt->reclaim_reset_compact = false;
+        }
+        uint8_t req[SWIPTERMD_U32_MSG_SIZE];
+        swiptermd_enc_u32(req, flags);
+
+        struct timespec deadline;
+        clock_gettime(CLOCK_REALTIME, &deadline);
+        deadline.tv_sec += RECLAIM_RPC_TIMEOUT_SEC;
+
+        uint8_t *reply = NULL;
+        uint32_t rlen = 0;
+        if (control_rpc(rt, SWIPTERMD_OP_RECLAIM, req, sizeof(req), &reply, &rlen, &deadline) == 0) {
+            int32_t guest_status = 0;
+            if (swiptermd_dec_err(reply, rlen, &guest_status) && guest_status > 0) {
+                status = guest_status;
+            }
+            free(reply);
+        }
+    }
+
+    if (rt->vm && !rt->reclaim_stopped && !atomic_load(&rt->shutting_down)) {
+        cpu_pool_reclaim(rt->vm->cpu_pool, aggressive);
+    }
+    return status;
+}
+
+static void reclaim_arm_on_queue(void *ctx) {
+    swipterm_runtime *rt = ctx;
+    atomic_store_explicit(&rt->reclaim_arm_queued, false, memory_order_release);
+    if (rt->reclaim_stopped || atomic_load(&rt->shutting_down) || !rt->reclaim_timer) {
+        return;
+    }
+    rt->reclaim_reset_compact = true;
+    if (!rt->reclaim_timer_active) {
+        reclaim_reset_tracker(rt);
+        rt->reclaim_timer_active = true;
+        uint64_t interval = (uint64_t)RECLAIM_POLL_INTERVAL_SEC * NSEC_PER_SEC;
+        dispatch_source_set_timer(rt->reclaim_timer, dispatch_time(DISPATCH_TIME_NOW, (int64_t)interval),
+                                  interval, NSEC_PER_SEC);
+    }
+}
+
+static void reclaim_urgent_on_queue(void *ctx) {
+    swipterm_runtime *rt = ctx;
+    atomic_store_explicit(&rt->reclaim_urgent_queued, false, memory_order_release);
+    (void)reclaim_execute_on_queue(rt, false);
+}
+
+static void reclaim_aggressive_on_queue(void *ctx) {
+    swipterm_runtime *rt = ctx;
+    (void)reclaim_execute_on_queue(rt, true);
+}
+
+static void reclaim_on_tick(void *ctx) {
+    swipterm_runtime *rt = ctx;
+    if (!rt || !rt->vm || rt->reclaim_stopped || atomic_load(&rt->shutting_down)) {
+        return;
+    }
+    if (atomic_load_explicit(&rt->vm->suspended, memory_order_acquire)) {
+        rt->reclaim_have_sample = false;
+        return;
+    }
+
+    uint64_t wall_ns = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    uint64_t vcpu_ns = vmm_sample_cpu_time_ns(rt->vm);
+    if (!rt->reclaim_have_sample || wall_ns <= rt->reclaim_prev_wall_ns || vcpu_ns < rt->reclaim_prev_vcpu_ns) {
+        reclaim_reset_tracker(rt);
+        rt->reclaim_prev_wall_ns = wall_ns;
+        rt->reclaim_prev_vcpu_ns = vcpu_ns;
+        rt->reclaim_have_sample = true;
+        return;
+    }
+
+    uint64_t busy = vcpu_ns - rt->reclaim_prev_vcpu_ns;
+    uint64_t total = (wall_ns - rt->reclaim_prev_wall_ns) * rt->vm->cpu_count;
+    if (busy > total) {
+        busy = total;
+    }
+    rt->reclaim_prev_wall_ns = wall_ns;
+    rt->reclaim_prev_vcpu_ns = vcpu_ns;
+
+    size_t idx = rt->reclaim_win_idx;
+    if (rt->reclaim_win_count == RECLAIM_WINDOW_INTERVALS) {
+        rt->reclaim_win_busy -= rt->reclaim_busy_win[idx];
+        rt->reclaim_win_total -= rt->reclaim_total_win[idx];
+    } else {
+        rt->reclaim_win_count++;
+    }
+    rt->reclaim_busy_win[idx] = busy;
+    rt->reclaim_total_win[idx] = total;
+    rt->reclaim_win_busy += busy;
+    rt->reclaim_win_total += total;
+    rt->reclaim_win_idx = (idx + 1) % RECLAIM_WINDOW_INTERVALS;
+
+    bool interval_idle = total == 0 || busy * 1000ULL <= total * RECLAIM_BUSY_THRESHOLD_PER_MILLE;
+    bool window_idle = rt->reclaim_win_count == RECLAIM_WINDOW_INTERVALS &&
+                       (rt->reclaim_win_total == 0 ||
+                        rt->reclaim_win_busy * 1000ULL <= rt->reclaim_win_total * RECLAIM_BUSY_THRESHOLD_PER_MILLE);
+    if (!window_idle || !interval_idle) {
+        return;
+    }
+
+    uint64_t gen_before = atomic_load_explicit(&rt->reclaim_dirty_gen, memory_order_acquire);
+    int more = reclaim_execute_on_queue(rt, false);
+    if (rt->vm && !rt->reclaim_stopped) {
+        rt->reclaim_prev_wall_ns = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+        rt->reclaim_prev_vcpu_ns = vmm_sample_cpu_time_ns(rt->vm);
+    }
+    if (more <= 0 && atomic_load_explicit(&rt->reclaim_dirty_gen, memory_order_acquire) == gen_before) {
+        dispatch_source_set_timer(rt->reclaim_timer, DISPATCH_TIME_FOREVER, DISPATCH_TIME_FOREVER, 0);
+        rt->reclaim_timer_active = false;
+        reclaim_reset_tracker(rt);
+    }
+}
+
+static void reclaim_mark_dirty(swipterm_runtime *rt) {
+    if (!rt || atomic_load(&rt->shutting_down)) {
+        return;
+    }
+    atomic_fetch_add_explicit(&rt->reclaim_dirty_gen, 1, memory_order_acq_rel);
+    if (rt->reclaim_queue && !atomic_exchange_explicit(&rt->reclaim_arm_queued, true, memory_order_acq_rel)) {
+        dispatch_async_f(rt->reclaim_queue, rt, reclaim_arm_on_queue);
+    }
+}
+
+static void vmm_on_disk_growth(void *ctx) {
+    swipterm_runtime *rt = ctx;
+    if (!rt || atomic_load(&rt->shutting_down)) {
+        return;
+    }
+    reclaim_mark_dirty(rt);
+
+    task_vm_info_data_t info = {0};
+    mach_msg_type_number_t count = TASK_VM_INFO_COUNT;
+    if (task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&info, &count) == KERN_SUCCESS &&
+        info.limit_bytes_remaining > 0 && info.limit_bytes_remaining < cpu_host_profile()->host_reserve &&
+        rt->reclaim_queue && !atomic_exchange_explicit(&rt->reclaim_urgent_queued, true, memory_order_acq_rel)) {
+        dispatch_async_f(rt->reclaim_queue, rt, reclaim_urgent_on_queue);
+    }
+}
+
+static void reclaim_init(swipterm_runtime *rt) {
+    dispatch_queue_attr_t attr = dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_UTILITY, 0);
+    rt->reclaim_queue = dispatch_queue_create("io.swipt.swipterm.reclaim", attr);
+    if (!rt->reclaim_queue) {
+        return;
+    }
+    rt->reclaim_timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, rt->reclaim_queue);
+    if (rt->reclaim_timer) {
+        dispatch_set_context(rt->reclaim_timer, rt);
+        dispatch_source_set_timer(rt->reclaim_timer, DISPATCH_TIME_FOREVER, DISPATCH_TIME_FOREVER, 0);
+        dispatch_source_set_event_handler_f(rt->reclaim_timer, reclaim_on_tick);
+        dispatch_resume(rt->reclaim_timer);
+    }
+    rt->pressure_source = dispatch_source_create(
+        DISPATCH_SOURCE_TYPE_MEMORYPRESSURE, 0,
+        DISPATCH_MEMORYPRESSURE_WARN | DISPATCH_MEMORYPRESSURE_CRITICAL, rt->reclaim_queue);
+    if (rt->pressure_source) {
+        dispatch_set_context(rt->pressure_source, rt);
+        dispatch_source_set_event_handler_f(rt->pressure_source, reclaim_aggressive_on_queue);
+        dispatch_resume(rt->pressure_source);
+    }
+    if (atomic_load_explicit(&rt->reclaim_dirty_gen, memory_order_acquire) != 0) {
+        dispatch_async_f(rt->reclaim_queue, rt, reclaim_arm_on_queue);
+    }
+}
+
+static void reclaim_stop_on_queue(void *ctx) {
+    swipterm_runtime *rt = ctx;
+    rt->reclaim_stopped = true;
+    if (rt->pressure_source) {
+        dispatch_set_context(rt->pressure_source, NULL);
+        dispatch_source_cancel(rt->pressure_source);
+    }
+    if (rt->reclaim_timer) {
+        dispatch_set_context(rt->reclaim_timer, NULL);
+        dispatch_source_cancel(rt->reclaim_timer);
+        rt->reclaim_timer_active = false;
+    }
+}
+
+static void reclaim_noop(void *ctx) {
+    (void)ctx;
+}
+
+static void reclaim_stop(swipterm_runtime *rt) {
+    if (!rt->reclaim_queue) {
+        return;
+    }
+    dispatch_sync_f(rt->reclaim_queue, rt, reclaim_stop_on_queue);
+    dispatch_sync_f(rt->reclaim_queue, NULL, reclaim_noop);
+}
+
+static void reclaim_release(swipterm_runtime *rt) {
+    if (rt->pressure_source) {
+        dispatch_release(rt->pressure_source);
+        rt->pressure_source = NULL;
+    }
+    if (rt->reclaim_timer) {
+        dispatch_release(rt->reclaim_timer);
+        rt->reclaim_timer = NULL;
+    }
+    if (rt->reclaim_queue) {
+        dispatch_release(rt->reclaim_queue);
+        rt->reclaim_queue = NULL;
+    }
+}
+
 static size_t default_ram_size(void) {
     const uint64_t step = 16ULL << 20;
     const uint64_t min_size = 256ULL << 20;
@@ -2043,6 +2305,7 @@ static int connect_guest(swipterm_runtime *rt) {
 }
 
 static void teardown_machine(swipterm_runtime *rt) {
+    reclaim_stop(rt);
     if (rt->control_rx_started) {
         pthread_join(rt->control_rx_thread, NULL);
         rt->control_rx_started = false;
@@ -2097,6 +2360,7 @@ static int boot_machine(swipterm_runtime *rt, const swipterm_options *options, b
         .network = rt->network,
         .callback_ctx = rt,
         .on_halt = vmm_on_halt,
+        .on_disk_growth = vmm_on_disk_growth,
     };
     char snapshot_buf[1024];
     int snapshot_len = snprintf(snapshot_buf, sizeof(snapshot_buf), "%s/.preboot_snapshot", options->root_path);
@@ -2233,8 +2497,8 @@ int swipterm_boot(const swipterm_options *options, swipterm_runtime **runtime_ou
     rc = host_error(boot_plan_resolve(disk_fd, options->kernel, options->kernel_release, &plan));
     char cmdline[2048];
     if (rc == 0) {
-        snprintf(cmdline, sizeof(cmdline), "console=ttyAMA0 earlycon quiet panic=-1%s",
-                 boot_plan_page_size(plan) == KERNEL_PAGE_16K ? " page_reporting.page_reporting_order=7" : "");
+        snprintf(cmdline, sizeof(cmdline), "console=ttyAMA0 earlycon quiet panic=-1 page_reporting.page_reporting_order=%u",
+                 boot_plan_page_size(plan) == KERNEL_PAGE_16K ? 2U : 4U);
         rc = boot_machine(rt, options, plan, disk_path, cmdline);
     }
     if (rc == -LINUX_ENOEXEC && error_message) {
@@ -2266,6 +2530,7 @@ int swipterm_boot(const swipterm_options *options, swipterm_runtime **runtime_ou
         return cfg_rc;
     }
 
+    reclaim_init(rt);
     *runtime_out = rt;
     return 0;
 }
@@ -2457,6 +2722,7 @@ void swipterm_shutdown(swipterm_runtime *rt) {
     if (rt->shutdown_pipe[0] >= 0) {
         close(rt->shutdown_pipe[0]);
     }
+    reclaim_release(rt);
     pthread_mutex_destroy(&rt->control_tx_lock);
     pthread_mutex_destroy(&rt->state_lock);
     pthread_mutex_destroy(&rt->clipboard_write_lock);
@@ -2557,6 +2823,7 @@ void swipterm_suspend(swipterm_runtime *rt) {
         (void)control_rpc(rt, SWIPTERMD_OP_SUSPEND, NULL, 0, NULL, NULL, &deadline);
     }
     vmm_suspend(rt->vm);
+    cpu_pool_reclaim(rt->vm->cpu_pool, true);
 }
 
 void swipterm_resume(swipterm_runtime *rt) {
@@ -2569,6 +2836,13 @@ void swipterm_resume(swipterm_runtime *rt) {
     uint8_t req[SWIPTERMD_RESUME_REQ_SIZE];
     swiptermd_enc_resume_req(req, (int64_t)now.tv_sec * 1000000000LL + now.tv_nsec);
     (void)control_send(rt, SWIPTERMD_OP_RESUME, 0, req, sizeof(req));
+}
+
+void swipterm_reclaim_memory(swipterm_runtime *rt) {
+    if (!rt || atomic_load(&rt->shutting_down) || !rt->reclaim_queue) {
+        return;
+    }
+    dispatch_async_f(rt->reclaim_queue, rt, reclaim_aggressive_on_queue);
 }
 
 int swipterm_root_kernels(const char *root_path, char ***releases_out, size_t *count_out) {

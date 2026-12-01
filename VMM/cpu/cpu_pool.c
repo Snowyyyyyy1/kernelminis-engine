@@ -392,3 +392,61 @@ uint64_t cpu_pool_retire_all(cpu_pool_t *pool) {
     os_unfair_lock_unlock(&pool->lock);
     return epoch;
 }
+
+static bool pa_in_ranges(uint64_t pa_page, const cpu_pa_range_t *ranges, size_t count) {
+    size_t lo = 0, hi = count;
+    while (lo < hi) {
+        size_t mid = lo + (hi - lo) / 2;
+        if (ranges[mid].end <= pa_page) {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    return lo < count && ranges[lo].start < pa_page + VMM_PAGE_SIZE;
+}
+
+void cpu_pool_retire_ranges(cpu_pool_t *pool, const cpu_pa_range_t *ranges, size_t count) {
+    if (pool == NULL || count == 0) {
+        return;
+    }
+    os_unfair_lock_lock(&pool->lock);
+    uint32_t prev_tail = pool->retire_tail;
+    for (uint32_t slot = 0; slot < pool->slots; ++slot) {
+        if (!pool->slot_live[slot]) {
+            continue;
+        }
+        ir_page_t *pg = pool_page(pool, slot);
+        if (!pa_in_ranges(pg->pa_page, ranges, count)) {
+            continue;
+        }
+        atomic_fetch_add_explicit(cpu_pool_pfn_gen(pool, pg->pa_page), 1, memory_order_seq_cst);
+        pool_unlink(pool, slot);
+        pool_retire(pool, slot);
+    }
+    pool_retire_stamp(pool, prev_tail);
+    os_unfair_lock_unlock(&pool->lock);
+    cpu_pool_trim(pool, NULL);
+}
+
+void cpu_pool_reclaim(cpu_pool_t *pool, bool aggressive) {
+    if (pool == NULL) {
+        return;
+    }
+    os_unfair_lock_lock(&pool->lock);
+    uint32_t prev_tail = pool->retire_tail;
+    for (uint32_t slot = 0; slot < pool->slots; ++slot) {
+        if (!pool->slot_live[slot]) {
+            continue;
+        }
+        ir_page_t *pg = pool_page(pool, slot);
+        if (!aggressive && atomic_exchange_explicit(&pg->ref, 0, memory_order_relaxed) != 0) {
+            continue;
+        }
+        pool_unlink(pool, slot);
+        pool_retire(pool, slot);
+    }
+    pool_retire_stamp(pool, prev_tail);
+    os_unfair_lock_unlock(&pool->lock);
+    cpu_pool_trim(pool, NULL);
+}

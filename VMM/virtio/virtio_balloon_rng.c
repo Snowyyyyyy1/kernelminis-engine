@@ -1,5 +1,6 @@
 #include "virtio_internal.h"
 
+#include <mach/vm_page_size.h>
 #include <stdlib.h>
 #include <sys/mman.h>
 
@@ -16,7 +17,6 @@ enum {
     VIRTIO_BALLOON_VQ_REPORTING = 2,
     VIRTIO_BALLOON_QUEUE_SIZE = 128,
     VIRTIO_BALLOON_MAX_IOV = 256,
-    VIRTIO_BALLOON_HOST_PAGE = 0x4000,
 };
 
 typedef struct __attribute__((packed)) virtio_balloon_config {
@@ -98,15 +98,22 @@ static void balloon_reclaim_spans(const vmm_machine_t *vm, balloon_span_t *spans
         }
     }
 
-    const uintptr_t mask = (uintptr_t)(VIRTIO_BALLOON_HOST_PAGE - 1);
+    const uintptr_t mask = (uintptr_t)(vm_kernel_page_size - 1);
+    cpu_pa_range_t pa_ranges[VIRTIO_BALLOON_MAX_IOV];
+    size_t pa_count = 0;
     for (size_t i = 0; i < merged; i++) {
         uintptr_t aligned_start = (spans[i].start + mask) & ~mask;
         uintptr_t aligned_end = spans[i].end & ~mask;
         if (aligned_end > aligned_start) {
             mmap((void *)aligned_start, (size_t)(aligned_end - aligned_start), PROT_READ | PROT_WRITE,
                  MAP_ANON | MAP_PRIVATE | MAP_FIXED, -1, 0);
+            pa_ranges[pa_count++] = (cpu_pa_range_t){
+                .start = VMM_RAM_BASE + (uint64_t)(aligned_start - ram_lo),
+                .end = VMM_RAM_BASE + (uint64_t)(aligned_end - ram_lo),
+            };
         }
     }
+    cpu_pool_retire_ranges(vm->cpu_pool, pa_ranges, pa_count);
 }
 
 static uint64_t virtio_balloon_get_features(virtio_dev_t *dev) {

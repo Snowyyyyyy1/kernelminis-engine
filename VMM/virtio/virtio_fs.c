@@ -2189,7 +2189,9 @@ static void fs_drain_queue(virtio_fs_t *fs, uint32_t qidx) {
         if (virtqueue_pop(dev, vq, iov, VIRTIO_FS_MAX_IOV, &head, &count) <= 0) {
             break;
         }
+        size_t req_in = virtio_iov_total(iov, count, false);
         uint32_t written = fs_handle_request(fs, iov, count);
+        vmm_record_disk_io(dev->vm, req_in + written);
         virtqueue_push(dev, vq, head, written);
         fs_trim_fds(fs);
         pushed = true;

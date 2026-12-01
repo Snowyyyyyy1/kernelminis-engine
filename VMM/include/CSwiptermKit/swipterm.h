@@ -106,6 +106,7 @@ int swipterm_start_init(swipterm_runtime *runtime, const char *path,
                         size_t argc, const char *const *argv, const char *const *envp);
 void swipterm_suspend(swipterm_runtime *runtime);
 void swipterm_resume(swipterm_runtime *runtime);
+void swipterm_reclaim_memory(swipterm_runtime *runtime);
 
 typedef enum {
     SWIPTERM_STDIO_NULL = 0,

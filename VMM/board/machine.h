@@ -24,10 +24,12 @@ typedef struct vmm_config {
     swipterm_network *network;
     void *callback_ctx;
     void (*on_halt)(void *ctx);
+    void (*on_disk_growth)(void *ctx);
 } vmm_config_t;
 
 enum {
     VMM_TLB_RING = 64,
+    VMM_DISK_GROWTH_STEP = 64 << 20,
 };
 
 struct vmm_machine {
@@ -43,15 +45,27 @@ struct vmm_machine {
     alignas(128) _Atomic bool running;
     _Atomic bool suspended;
     _Atomic uint64_t timer_base;
+    _Atomic uint64_t disk_io_bytes;
 
     virtio_dev_t *virtio_devs[VMM_VIRTIO_MMIO_SLOTS];
 
     void *callback_ctx;
     void (*on_halt)(void *ctx);
+    void (*on_disk_growth)(void *ctx);
 
     vmm_tlbi_t tlb_ring[VMM_TLB_RING];
     struct cpu_pool *cpu_pool;
 };
+
+static inline void vmm_record_disk_io(vmm_machine_t *vm, size_t bytes) {
+    if (bytes == 0) {
+        return;
+    }
+    uint64_t prev = atomic_fetch_add_explicit(&vm->disk_io_bytes, bytes, memory_order_relaxed);
+    if (vm->on_disk_growth && (prev / VMM_DISK_GROWTH_STEP) != ((prev + bytes) / VMM_DISK_GROWTH_STEP)) {
+        vm->on_disk_growth(vm->callback_ctx);
+    }
+}
 
 vmm_machine_t *vmm_create(const vmm_config_t *config, int *err_out);
 int vmm_start(vmm_machine_t *vm);

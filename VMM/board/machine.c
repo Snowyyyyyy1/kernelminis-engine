@@ -1379,6 +1379,7 @@ vmm_machine_t *vmm_create(const vmm_config_t *config, int *err_out) {
     vm->cpu_count = config->cpu_count;
     vm->callback_ctx = config->callback_ctx;
     vm->on_halt = config->on_halt;
+    vm->on_disk_growth = config->on_disk_growth;
 
     cpu_jit_reserve();
 

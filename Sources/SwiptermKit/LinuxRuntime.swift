@@ -299,6 +299,10 @@ public final class LinuxRuntime: @unchecked Sendable {
         try? withActiveHandle { swipterm_resume($0) }
     }
 
+    public func reclaimMemory() {
+        try? withActiveHandle { swipterm_reclaim_memory($0) }
+    }
+
     public func waitReady(timeout: TimeInterval) async throws {
         try await withThrowingTaskGroup(of: Void.self) { group in
             group.addTask {

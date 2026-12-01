@@ -204,6 +204,11 @@ void usage_setup(void);
 void usage_shutdown(void);
 void usage_handle_read(uint32_t req_id);
 
+void reclaim_setup(void);
+void reclaim_shutdown(void);
+void reclaim_for_suspend(void);
+void reclaim_handle_req(uint32_t req_id, const uint8_t *body, uint32_t len);
+
 int host_cmd_setup(const char *guest_dir);
 int host_cmd_borrow_stdio(uint32_t invocation_id, int fds[3]);
 void host_cmd_cuse_shutdown(void);

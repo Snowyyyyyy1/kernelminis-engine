@@ -706,6 +706,7 @@ static void finish(void) {
     sessions_shutdown();
     disk_shutdown();
     usage_shutdown();
+    reclaim_shutdown();
     reap_children(REAP_GRACE_MS);
     ns_close_namespaces();
     if (g_daemon.root_fd >= 0) {
@@ -768,7 +769,11 @@ static void dispatch_ctrl_frame(const swiptermd_frame_hdr_t *hdr, const uint8_t 
         break;
     case SWIPTERMD_OP_SUSPEND:
         sync();
+        reclaim_for_suspend();
         ctrl_send_err_reply(SWIPTERMD_OP_SUSPEND, hdr->req_id, 0);
+        break;
+    case SWIPTERMD_OP_RECLAIM:
+        reclaim_handle_req(hdr->req_id, body, hdr->body_len);
         break;
     case SWIPTERMD_OP_RESUME: {
         int64_t realtime_ns = 0;
@@ -1065,6 +1070,7 @@ int main(int argc, char **argv) {
         return 1;
     }
     usage_setup();
+    reclaim_setup();
 
     bool clipboard_ok = true;
     boot_rc = clipboard_setup();
@@ -1103,7 +1109,7 @@ int main(int argc, char **argv) {
 
     sock_mirror_init();
 
-    uint32_t caps = SWIPTERMD_CAP_USAGE;
+    uint32_t caps = SWIPTERMD_CAP_USAGE | SWIPTERMD_CAP_RECLAIM;
     if (cuse_available())
         caps |= SWIPTERMD_CAP_DEVICES;
     if (virtiofs_available())

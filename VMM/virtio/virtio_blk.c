@@ -155,6 +155,7 @@ static uint8_t blk_handle_rw(virtio_blk_t *blk, uint32_t type, uint64_t sector,
         }
     }
 
+    vmm_record_disk_io(blk->dev->vm, done);
     if (type == VIRTIO_BLK_T_IN) {
         *written_out = (uint32_t)done;
     }
