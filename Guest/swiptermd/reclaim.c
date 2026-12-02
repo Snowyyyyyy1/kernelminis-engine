@@ -153,8 +153,7 @@ static void *reclaim_worker_main(void *arg) {
     pthread_mutex_unlock(&g_reclaim_lock);
 
     if (efd >= 0) {
-        uint64_t val = 1;
-        (void)write(efd, &val, sizeof(val));
+        (void)eventfd_write(efd, 1);
     }
     return NULL;
 }
