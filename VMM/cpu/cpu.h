@@ -44,6 +44,18 @@ typedef enum vcpu_stop_reason : uint32_t {
     VCPU_STOP_PANIC = 4,
 } vcpu_stop_reason_t;
 
+typedef enum vcpu_exit_kind : uint8_t {
+    VCPU_EXIT_NONE = 0,
+    VCPU_EXIT_SYNC = 1,
+    VCPU_EXIT_IRQ = 2,
+} vcpu_exit_kind_t;
+
+typedef struct vcpu_exit {
+    uint64_t far;
+    uint32_t esr;
+    vcpu_exit_kind_t kind;
+} vcpu_exit_t;
+
 typedef struct vcpu_sysreg_state {
     uint64_t csselr_el1;
     uint64_t actlr_el1;
@@ -195,6 +207,8 @@ struct vcpu {
     uint8_t ctx_stale;
     uint8_t l2_victim;
     bool main_guest;
+    bool user_only;
+    vcpu_exit_t exit;
 };
 
 typedef struct cpu_host_profile {

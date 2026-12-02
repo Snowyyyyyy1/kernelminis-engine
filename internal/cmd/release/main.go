@@ -1,7 +1,6 @@
 package main
 
 import (
-	"crypto/sha1"
 	"crypto/sha256"
 	"encoding/hex"
 	"flag"
@@ -19,22 +18,17 @@ import (
 	"github.com/sagernet/sing/common"
 	E "github.com/sagernet/sing/common/exceptions"
 	F "github.com/sagernet/sing/common/format"
+	"github.com/swipt-automation/SwiptermKit/internal/artifact"
 	"github.com/swipt-automation/SwiptermKit/internal/tool"
 )
 
 const (
-	manifestPath  = "Package.swift"
-	frameworkName = "LibSwipterm"
+	manifestPath = "Package.swift"
 )
 
+var frameworkNames = []string{"LibSwipterm", "LibSwiptermKernel"}
+
 var (
-	guestInputs = []string{
-		"Guest", "internal/cmd/build_guest", "internal/tool",
-	}
-	binaryInputs = []string{
-		"VMM", "Tools/gen_a64", "Guest", "go.mod", "go.sum", "internal", "libswipterm",
-		":(exclude)internal/cmd/release",
-	}
 	versionPattern = regexp.MustCompile(`^(\d+)\.(\d+)\.(\d+)$`)
 	errUsage       = E.New("usage: release resolve [VERSION] | release manifest [-repository OWNER/NAME -binary-tag BINARY_TAG]")
 )
@@ -100,23 +94,14 @@ func resolve(arguments []string) error {
 	}
 	var result strings.Builder
 	result.WriteString(F.ToString("version=", nextVersion, "\n"))
-	for _, artifact := range []struct {
-		name   string
-		inputs []string
-	}{
-		{"guest", guestInputs},
-		{"binary", binaryInputs},
-	} {
-		files, err := tool.Output(exec.Command("git", append([]string{"ls-files", "-s", "--"}, artifact.inputs...)...))
+	for _, item := range []artifact.Artifact{artifact.Guest, artifact.Kernel, artifact.Binary} {
+		tag, err := item.Tag()
 		if err != nil {
 			return err
 		}
-		hash := sha1.New()
-		hash.Write([]byte(F.ToString("blob ", len(files), "\x00", files)))
-		tag := artifact.name + "." + hex.EncodeToString(hash.Sum(nil))[:12]
 		result.WriteString(F.ToString(
-			artifact.name, "-tag=", tag, "\n",
-			artifact.name, "-exists=", exec.Command("gh", "release", "view", tag, "--json", "tagName").Run() == nil, "\n",
+			item.Name, "-tag=", tag, "\n",
+			item.Name, "-exists=", exec.Command("gh", "release", "view", tag, "--json", "tagName").Run() == nil, "\n",
 		))
 	}
 	path := os.Getenv("GITHUB_OUTPUT")
@@ -178,7 +163,7 @@ func resolveVersion(requested string, tags []string, now time.Time) (version, er
 func manifest(arguments []string) error {
 	flags := flag.NewFlagSet("manifest", flag.ContinueOnError)
 	repository := flags.String("repository", "", "GitHub repository that publishes the binaries")
-	binaryTag := flags.String("binary-tag", "", "release tag of LibSwipterm")
+	binaryTag := flags.String("binary-tag", "", "release tag of the binary frameworks")
 	err := flags.Parse(arguments)
 	if err != nil {
 		return err
@@ -190,29 +175,31 @@ func manifest(arguments []string) error {
 	if err != nil {
 		return err
 	}
-	frameworkPath := "Frameworks/" + frameworkName + ".xcframework"
-	location := regexp.MustCompile(`(?m)^([ \t]*)(?:path: "` + regexp.QuoteMeta(frameworkPath) + `"|url: "[^"\n]*/` +
-		regexp.QuoteMeta(frameworkName) + `\.xcframework\.zip",\n[ \t]*checksum: "[^"\n]*")$`)
-	if len(location.FindAllIndex(content, -1)) != 1 {
-		return E.New(manifestPath, " must declare the ", frameworkName, " binary target by exactly one path or url and checksum")
-	}
-	replacement := `${1}path: "` + frameworkPath + `"`
-	if *repository != "" {
-		archive, err := os.Open("build/" + frameworkName + ".xcframework.zip")
-		if err != nil {
-			return err
+	for _, frameworkName := range frameworkNames {
+		frameworkPath := "Frameworks/" + frameworkName + ".xcframework"
+		location := regexp.MustCompile(`(?m)^([ \t]*)(?:path: "` + regexp.QuoteMeta(frameworkPath) + `"|url: "[^"\n]*/` +
+			regexp.QuoteMeta(frameworkName) + `\.xcframework\.zip",\n[ \t]*checksum: "[^"\n]*")$`)
+		if len(location.FindAllIndex(content, -1)) != 1 {
+			return E.New(manifestPath, " must declare the ", frameworkName, " binary target by exactly one path or url and checksum")
 		}
-		hash := sha256.New()
-		_, err = io.Copy(hash, archive)
-		archive.Close()
-		if err != nil {
-			return err
+		replacement := `${1}path: "` + frameworkPath + `"`
+		if *repository != "" {
+			archive, err := os.Open("build/" + frameworkName + ".xcframework.zip")
+			if err != nil {
+				return err
+			}
+			hash := sha256.New()
+			_, err = io.Copy(hash, archive)
+			archive.Close()
+			if err != nil {
+				return err
+			}
+			replacement = F.ToString(
+				`${1}url: "https://github.com/`, *repository, "/releases/download/", *binaryTag, "/", frameworkName, `.xcframework.zip",`, "\n",
+				`${1}checksum: "`, hex.EncodeToString(hash.Sum(nil)), `"`,
+			)
 		}
-		replacement = F.ToString(
-			`${1}url: "https://github.com/`, *repository, "/releases/download/", *binaryTag, "/", frameworkName, `.xcframework.zip",`, "\n",
-			`${1}checksum: "`, hex.EncodeToString(hash.Sum(nil)), `"`,
-		)
+		content = location.ReplaceAll(content, []byte(replacement))
 	}
-	content = location.ReplaceAll(content, []byte(replacement))
 	return os.WriteFile(manifestPath, content, 0o644)
 }

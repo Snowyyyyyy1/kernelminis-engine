@@ -430,11 +430,75 @@ static void vmm_save_snapshot(vmm_machine_t *vm, const char *path) {
 }
 
 static void request_stop_all(vmm_machine_t *vm) {
+    vmm_machine_priv_t *priv = vmm_priv(vm);
     for (uint32_t i = 0; i < vm->cpu_count; i++) {
         if (vm->cpus[i]) {
             atomic_store_explicit(&vm->cpus[i]->stop_requested, true, memory_order_release);
             vmm_vcpu_wake(vm, i);
         }
+        if (!atomic_load_explicit(&vm->running, memory_order_acquire) && priv->semaphores_created) {
+            semaphore_signal(priv->resume_sem[i]);
+        }
+    }
+    if (!atomic_load_explicit(&vm->running, memory_order_acquire) && priv->semaphores_created) {
+        semaphore_signal(priv->suspend_ack);
+    }
+    if (priv->native_instance) {
+        vm->native_kernel->preempt(priv->native_instance);
+    }
+}
+
+bool vmm_vcpu_checkpoint_ext(vcpu_t *cpu, bool signal_context) {
+    vmm_machine_t *vm = cpu->vm;
+    vmm_machine_priv_t *priv = vmm_priv(vm);
+    uint32_t id = cpu->cpu_id;
+    while (atomic_load_explicit(&vm->suspended, memory_order_seq_cst)) {
+        if (!atomic_load_explicit(&vm->running, memory_order_acquire)) {
+            return false;
+        }
+        atomic_store_explicit(&cpu->halted_wfi, true, memory_order_release);
+        uint32_t epoch = atomic_load_explicit(&priv->suspend_epoch, memory_order_acquire);
+        if (atomic_exchange_explicit(&priv->cpu_suspended_epoch[id], epoch, memory_order_seq_cst) != epoch) {
+            semaphore_signal(priv->suspend_ack);
+        }
+        while (atomic_load_explicit(&priv->suspend_epoch, memory_order_acquire) == epoch &&
+               atomic_load_explicit(&vm->suspended, memory_order_seq_cst) &&
+               atomic_load_explicit(&vm->running, memory_order_acquire)) {
+            semaphore_wait(priv->resume_sem[id]);
+        }
+        if (!atomic_load_explicit(&vm->running, memory_order_acquire)) {
+            return false;
+        }
+        atomic_store_explicit(&cpu->stop_requested, false, memory_order_seq_cst);
+        atomic_store_explicit(&cpu->halted_wfi, false, memory_order_seq_cst);
+        if (!signal_context) {
+            mmu_poll_shootdown(cpu);
+            vmm_timer_sync(cpu);
+        }
+    }
+    return atomic_load_explicit(&vm->running, memory_order_acquire);
+}
+
+bool vmm_vcpu_checkpoint(vcpu_t *cpu) {
+    return vmm_vcpu_checkpoint_ext(cpu, false);
+}
+
+static void run_native(vcpu_t *cpu) {
+    vmm_machine_t *vm = cpu->vm;
+    vmm_machine_priv_t *priv = vmm_priv(vm);
+    vm->native_kernel->run(priv->native_instance, (swipterm_kernel_cpu *)cpu, cpu->cpu_id);
+    pthread_mutex_lock(&priv->state_lock);
+    atomic_store_explicit(&priv->cpu_online[cpu->cpu_id], false, memory_order_release);
+    bool last = atomic_load_explicit(&vm->running, memory_order_acquire);
+    for (uint32_t i = 0; i < vm->cpu_count; i++) {
+        last = last && !atomic_load_explicit(&priv->cpu_online[i], memory_order_acquire);
+    }
+    pthread_cond_broadcast(&priv->suspend_cond);
+    pthread_mutex_unlock(&priv->state_lock);
+    semaphore_signal(priv->suspend_ack);
+    vmm_timer_sync(cpu);
+    if (last) {
+        vmm_power_off(vm, false);
     }
 }
 
@@ -450,28 +514,12 @@ static void *vcpu_thread_main(void *arg) {
     mmu_poll_shootdown(cpu);
     vmm_timer_sync(cpu);
 
-    while (atomic_load_explicit(&vm->running, memory_order_acquire) &&
-           atomic_load_explicit(&priv->cpu_online[id], memory_order_acquire)) {
-        if (atomic_load_explicit(&vm->suspended, memory_order_acquire)) {
-            atomic_store_explicit(&cpu->halted_wfi, true, memory_order_release);
-            pthread_mutex_lock(&priv->state_lock);
-            priv->suspended_count++;
-            pthread_cond_broadcast(&priv->suspend_cond);
-            while (atomic_load_explicit(&vm->suspended, memory_order_acquire) &&
-                   atomic_load_explicit(&vm->running, memory_order_acquire)) {
-                pthread_cond_wait(&priv->suspend_cond, &priv->state_lock);
-            }
-            priv->suspended_count--;
-            pthread_mutex_unlock(&priv->state_lock);
-            if (!atomic_load_explicit(&vm->running, memory_order_acquire)) {
-                break;
-            }
-            atomic_store_explicit(&cpu->stop_requested, false, memory_order_release);
-            atomic_store_explicit(&cpu->halted_wfi, false, memory_order_seq_cst);
-            mmu_poll_shootdown(cpu);
-            vmm_timer_sync(cpu);
+    if (vm->native_kernel) {
+        if (vmm_vcpu_checkpoint(cpu)) {
+            run_native(cpu);
         }
-
+    }
+    while (atomic_load_explicit(&priv->cpu_online[id], memory_order_acquire) && vmm_vcpu_checkpoint(cpu)) {
         vcpu_stop_reason_t reason = vcpu_run(cpu);
         if (reason == VCPU_STOP_SUSPEND) {
             if (atomic_load_explicit(&priv->preboot_phase, memory_order_acquire) == VMM_PREBOOT_REACHED &&
@@ -516,6 +564,7 @@ static void *vcpu_thread_main(void *arg) {
     priv->thread_exited[id] = true;
     pthread_cond_broadcast(&priv->suspend_cond);
     pthread_mutex_unlock(&priv->state_lock);
+    semaphore_signal(priv->suspend_ack);
     return NULL;
 }
 
@@ -524,7 +573,7 @@ uint64_t vmm_sample_cpu_time_ns(vmm_machine_t *vm) {
     pthread_mutex_lock(&priv->state_lock);
     uint64_t total = priv->retired_vcpu_time_ns;
     for (uint32_t i = 0; i < vm->cpu_count; i++) {
-        if (priv->thread_started[i] && !priv->thread_exited[i]) {
+        if (atomic_load_explicit(&priv->thread_started[i], memory_order_acquire) && !priv->thread_exited[i]) {
             thread_extended_info_data_t info;
             mach_msg_type_number_t count = THREAD_EXTENDED_INFO_COUNT;
             if (thread_info(pthread_mach_thread_np(priv->threads[i]), THREAD_EXTENDED_INFO,
@@ -542,6 +591,9 @@ void vmm_vcpu_wake(vmm_machine_t *vm, uint32_t cpu_id) {
     vcpu_t *cpu = vm->cpus[cpu_id];
     atomic_store_explicit(&cpu->event_reg, true, memory_order_release);
     vmm_host_sev();
+    if (priv->native_instance) {
+        vm->native_kernel->interrupt(priv->native_instance, cpu_id);
+    }
     if (!atomic_load_explicit(&cpu->halted_wfi, memory_order_seq_cst)) {
         return;
     }
@@ -733,7 +785,7 @@ void vmm_vcpu_wfi(vcpu_t *cpu) {
     mmu_poll_shootdown(cpu);
 }
 
-static void vmm_notify_halt_once(vmm_machine_priv_t *priv) {
+static void notify_halt_once(vmm_machine_priv_t *priv, bool reboot) {
     bool should_call = false;
     pthread_mutex_lock(&priv->state_lock);
     if (!priv->halt_notified) {
@@ -742,8 +794,52 @@ static void vmm_notify_halt_once(vmm_machine_priv_t *priv) {
     }
     pthread_mutex_unlock(&priv->state_lock);
     if (should_call && priv->pub.on_halt) {
-        priv->pub.on_halt(priv->pub.callback_ctx);
+        priv->pub.on_halt(priv->pub.callback_ctx, reboot);
     }
+}
+
+void vmm_power_off(vmm_machine_t *vm, bool reboot) {
+    atomic_store_explicit(&vm->running, false, memory_order_release);
+    request_stop_all(vm);
+    notify_halt_once(vmm_priv(vm), reboot);
+}
+
+vmm_cpu_on_result_t vmm_cpu_on(vmm_machine_t *vm, uint32_t cpu_id, uint64_t entry, uint64_t context) {
+    vmm_machine_priv_t *priv = vmm_priv(vm);
+    pthread_mutex_lock(&priv->state_lock);
+    if (atomic_load_explicit(&priv->cpu_online[cpu_id], memory_order_acquire)) {
+        pthread_mutex_unlock(&priv->state_lock);
+        return VMM_CPU_ON_ALREADY_ON;
+    }
+    if (atomic_load_explicit(&priv->thread_started[cpu_id], memory_order_acquire)) {
+        pthread_t old_thr = priv->threads[cpu_id];
+        atomic_store_explicit(&priv->thread_started[cpu_id], false, memory_order_release);
+        pthread_mutex_unlock(&priv->state_lock);
+        pthread_join(old_thr, NULL);
+        pthread_mutex_lock(&priv->state_lock);
+    }
+
+    vcpu_t *target = vm->cpus[cpu_id];
+    if (vm->native_kernel) {
+        vmm_native_reset(target);
+    } else {
+        vcpu_reset(target, entry, context);
+    }
+    atomic_store_explicit(&priv->cpu_suspended_epoch[cpu_id], 0, memory_order_relaxed);
+    atomic_store_explicit(&priv->cpu_online[cpu_id], true, memory_order_release);
+
+    int rc = 0;
+    if (atomic_load_explicit(&vm->running, memory_order_acquire)) {
+        priv->thread_exited[cpu_id] = false;
+        atomic_store_explicit(&priv->thread_started[cpu_id], true, memory_order_release);
+        rc = pthread_create(&priv->threads[cpu_id], NULL, vcpu_thread_main, target);
+        if (rc != 0) {
+            atomic_store_explicit(&priv->thread_started[cpu_id], false, memory_order_release);
+            atomic_store_explicit(&priv->cpu_online[cpu_id], false, memory_order_release);
+        }
+    }
+    pthread_mutex_unlock(&priv->state_lock);
+    return rc == 0 ? VMM_CPU_ON_SUCCESS : VMM_CPU_ON_FAILED;
 }
 
 void vmm_handle_psci(vcpu_t *cpu) {
@@ -926,37 +1022,11 @@ void vmm_handle_psci(vcpu_t *cpu) {
             return;
         }
 
-        pthread_mutex_lock(&priv->state_lock);
-        if (atomic_load_explicit(&priv->cpu_online[target_id], memory_order_acquire)) {
-            pthread_mutex_unlock(&priv->state_lock);
-            cpu->x[0] = (uint64_t)PSCI_RET_ALREADY_ON;
-            return;
+        switch (vmm_cpu_on(vm, target_id, entry, ctx_id)) {
+        case VMM_CPU_ON_SUCCESS: cpu->x[0] = (uint64_t)PSCI_RET_SUCCESS; break;
+        case VMM_CPU_ON_ALREADY_ON: cpu->x[0] = (uint64_t)PSCI_RET_ALREADY_ON; break;
+        case VMM_CPU_ON_FAILED: cpu->x[0] = (uint64_t)PSCI_RET_INTERNAL_FAILURE; break;
         }
-        if (priv->thread_started[target_id]) {
-            pthread_t old_thr = priv->threads[target_id];
-            priv->thread_started[target_id] = false;
-            pthread_mutex_unlock(&priv->state_lock);
-            pthread_join(old_thr, NULL);
-            pthread_mutex_lock(&priv->state_lock);
-        }
-
-        vcpu_t *target = vm->cpus[target_id];
-        vcpu_reset(target, entry, ctx_id);
-        atomic_store_explicit(&priv->cpu_online[target_id], true, memory_order_release);
-
-        int rc = 0;
-        if (atomic_load_explicit(&vm->running, memory_order_acquire)) {
-            priv->thread_exited[target_id] = false;
-            rc = pthread_create(&priv->threads[target_id], NULL, vcpu_thread_main, target);
-            if (rc == 0) {
-                priv->thread_started[target_id] = true;
-            } else {
-                atomic_store_explicit(&priv->cpu_online[target_id], false, memory_order_release);
-            }
-        }
-        pthread_mutex_unlock(&priv->state_lock);
-
-        cpu->x[0] = (uint64_t)(rc == 0 ? PSCI_RET_SUCCESS : PSCI_RET_INTERNAL_FAILURE);
         return;
     }
 
@@ -987,9 +1057,7 @@ void vmm_handle_psci(vcpu_t *cpu) {
     case PSCI_FN_SYSTEM_RESET2:
     case PSCI_FN64_SYSTEM_RESET2:
         cpu->stop_reason = (func_id == PSCI_FN_SYSTEM_OFF) ? VCPU_STOP_HALT : VCPU_STOP_REBOOT;
-        atomic_store_explicit(&vm->running, false, memory_order_release);
-        request_stop_all(vm);
-        vmm_notify_halt_once(priv);
+        vmm_power_off(vm, func_id != PSCI_FN_SYSTEM_OFF);
         cpu->x[0] = (uint64_t)PSCI_RET_SUCCESS;
         return;
 
@@ -1030,7 +1098,7 @@ bool vmm_preboot_trap(vcpu_t *cpu) {
 
 int vmm_finish_preboot(vmm_machine_t *vm, const char *snapshot_path) {
     vmm_machine_priv_t *priv = vmm_priv(vm);
-    if (priv->restored_from_snapshot) {
+    if (priv->restored_from_snapshot || vm->native_kernel) {
         return 0;
     }
 
@@ -1146,7 +1214,9 @@ static int create_machine(vmm_machine_priv_t *priv) {
         }
         vm->cpus[i] = (vcpu_t *)mem;
         vcpu_init(vm->cpus[i], vm, i);
-        vcpu_enable_el2(vm->cpus[i]);
+        if (!vm->native_kernel) {
+            vcpu_enable_el2(vm->cpus[i]);
+        }
     }
 
     priv->gic = gicv2_create(vm);
@@ -1158,7 +1228,7 @@ static int create_machine(vmm_machine_priv_t *priv) {
     return vmm_timer_init(priv);
 }
 
-static int load_kernel_and_dtb(vmm_machine_t *vm, const vmm_config_t *config, uint64_t *entry_out) {
+static int load_kernel(vmm_machine_t *vm, const vmm_config_t *config, uint64_t *entry_out, uint64_t *end_out) {
     const uint8_t *img_ptr = (const uint8_t *)config->kernel_image;
     size_t img_len = config->kernel_size;
     uint64_t hdr_text_off = 0;
@@ -1175,23 +1245,24 @@ static int load_kernel_and_dtb(vmm_machine_t *vm, const vmm_config_t *config, ui
         return -ENOSPC;
     }
     memcpy(vm->ram + offset_in_ram, img_ptr, img_len);
+    *entry_out = kernel_load;
+    *end_out = kernel_load + reserved_span;
+    return 0;
+}
 
+static int load_initramfs_and_dtb(vmm_machine_t *vm, const vmm_config_t *config, uint64_t kernel_end) {
     if (config->initramfs_size >= vm->ram_size) {
         return -ENOSPC;
     }
     uint64_t initrd_addr =
         (VMM_RAM_BASE + (uint64_t)vm->ram_size - (uint64_t)config->initramfs_size) & ~(uint64_t)VMM_PAGE_MASK;
-    if (initrd_addr < kernel_load + reserved_span) {
+    if (initrd_addr < kernel_end) {
         return -ENOSPC;
     }
     memcpy(vm->ram + (initrd_addr - VMM_RAM_BASE), config->initramfs, config->initramfs_size);
 
     int rc = fdt_build(vm, config, initrd_addr, vm->ram + (VMM_DTB_ADDR - VMM_RAM_BASE), VMM_DTB_MAX_SIZE);
-    if (rc < 0) {
-        return rc;
-    }
-    *entry_out = kernel_load;
-    return 0;
+    return rc < 0 ? rc : 0;
 }
 
 static int restore_snapshot(vmm_machine_priv_t *priv, const vmm_config_t *config) {
@@ -1300,13 +1371,22 @@ static int cold_boot(vmm_machine_priv_t *priv, const vmm_config_t *config) {
 
     int rc = create_machine(priv);
     uint64_t entry = 0;
+    uint64_t kernel_end = VMM_KERNEL_ADDR;
+    if (rc == 0 && !vm->native_kernel) {
+        rc = load_kernel(vm, config, &entry, &kernel_end);
+    }
     if (rc == 0) {
-        rc = load_kernel_and_dtb(vm, config, &entry);
+        rc = load_initramfs_and_dtb(vm, config, kernel_end);
     }
     if (rc < 0) {
         return rc;
     }
-    vcpu_reset(vm->cpus[0], entry, VMM_DTB_ADDR);
+    if (vm->native_kernel) {
+        vmm_native_reset(vm->cpus[0]);
+        atomic_store(&priv->preboot_phase, VMM_PREBOOT_RELEASED);
+    } else {
+        vcpu_reset(vm->cpus[0], entry, VMM_DTB_ADDR);
+    }
     atomic_store_explicit(&priv->cpu_online[0], true, memory_order_release);
     for (uint32_t i = 1; i < vm->cpu_count; i++) {
         atomic_store_explicit(&vm->cpus[i]->halted_wfi, true, memory_order_release);
@@ -1377,15 +1457,37 @@ vmm_machine_t *vmm_create(const vmm_config_t *config, int *err_out) {
     vmm_machine_t *vm = &priv->pub;
     vm->ram_size = (config->ram_size + (size_t)VMM_RAM_ALIGN - 1) & ~((size_t)VMM_RAM_ALIGN - 1);
     vm->cpu_count = config->cpu_count;
+    vm->native_kernel = config->native_kernel;
     vm->callback_ctx = config->callback_ctx;
     vm->on_halt = config->on_halt;
     vm->on_disk_growth = config->on_disk_growth;
+
+    if (semaphore_create(mach_task_self(), &priv->suspend_ack, SYNC_POLICY_FIFO, 0) != KERN_SUCCESS) {
+        vmm_destroy(vm);
+        *err_out = ENOMEM;
+        return NULL;
+    }
+    for (uint32_t i = 0; i < VMM_MAX_VCPUS; i++) {
+        if (semaphore_create(mach_task_self(), &priv->resume_sem[i], SYNC_POLICY_FIFO, 0) != KERN_SUCCESS) {
+            for (uint32_t j = 0; j < i; j++) {
+                semaphore_destroy(mach_task_self(), priv->resume_sem[j]);
+            }
+            semaphore_destroy(mach_task_self(), priv->suspend_ack);
+            vmm_destroy(vm);
+            *err_out = ENOMEM;
+            return NULL;
+        }
+    }
+    priv->semaphores_created = true;
 
     cpu_jit_reserve();
 
     int rc = config->snapshot_path ? restore_snapshot(priv, config) : cold_boot(priv, config);
     if (rc == 0) {
         rc = attach_default_virtio(vm, config);
+    }
+    if (rc == 0 && vm->native_kernel) {
+        rc = vmm_native_create(vm);
     }
     if (rc < 0) {
         vmm_destroy(vm);
@@ -1420,10 +1522,10 @@ static void vmm_stop(vmm_machine_t *vm) {
     pthread_t to_join[VMM_MAX_VCPUS];
     bool has_join[VMM_MAX_VCPUS] = {0};
     for (uint32_t i = 0; i < VMM_MAX_VCPUS; i++) {
-        if (priv->thread_started[i]) {
+        if (atomic_load_explicit(&priv->thread_started[i], memory_order_acquire)) {
             to_join[i] = priv->threads[i];
             has_join[i] = true;
-            priv->thread_started[i] = false;
+            atomic_store_explicit(&priv->thread_started[i], false, memory_order_release);
         }
     }
     pthread_mutex_unlock(&priv->state_lock);
@@ -1446,13 +1548,14 @@ int vmm_start(vmm_machine_t *vm) {
             continue;
         }
         priv->thread_exited[i] = false;
+        atomic_store_explicit(&priv->thread_started[i], true, memory_order_release);
         int rc = pthread_create(&priv->threads[i], NULL, vcpu_thread_main, vm->cpus[i]);
         if (rc != 0) {
+            atomic_store_explicit(&priv->thread_started[i], false, memory_order_release);
             pthread_mutex_unlock(&priv->state_lock);
             vmm_stop(vm);
             return -rc;
         }
-        priv->thread_started[i] = true;
     }
     pthread_mutex_unlock(&priv->state_lock);
     return 0;
@@ -1460,35 +1563,35 @@ int vmm_start(vmm_machine_t *vm) {
 
 void vmm_suspend(vmm_machine_t *vm) {
     vmm_machine_priv_t *priv = vmm_priv(vm);
-    if (!atomic_load_explicit(&vm->running, memory_order_acquire)) {
-        return;
-    }
-    if (atomic_exchange_explicit(&vm->suspended, true, memory_order_acq_rel)) {
-        return;
-    }
     pthread_mutex_lock(&priv->state_lock);
+    if (!atomic_load_explicit(&vm->running, memory_order_acquire) ||
+        atomic_load_explicit(&vm->suspended, memory_order_acquire)) {
+        pthread_mutex_unlock(&priv->state_lock);
+        return;
+    }
+    uint32_t epoch = atomic_fetch_add_explicit(&priv->suspend_epoch, 1, memory_order_acq_rel) + 1U;
+    atomic_store_explicit(&vm->suspended, true, memory_order_seq_cst);
     pthread_cond_broadcast(&priv->suspend_cond);
     pthread_mutex_unlock(&priv->state_lock);
 
     vmm_timer_disarm_all(priv);
     request_stop_all(vm);
 
-    pthread_mutex_lock(&priv->state_lock);
     for (;;) {
-        uint32_t active = 0;
+        bool all_parked = true;
         for (uint32_t i = 0; i < vm->cpu_count; i++) {
-            if (priv->thread_started[i] &&
-                atomic_load_explicit(&priv->cpu_online[i], memory_order_acquire)) {
-                active++;
+            if (atomic_load_explicit(&priv->thread_started[i], memory_order_acquire) &&
+                atomic_load_explicit(&priv->cpu_online[i], memory_order_acquire) &&
+                atomic_load_explicit(&priv->cpu_suspended_epoch[i], memory_order_acquire) != epoch) {
+                all_parked = false;
+                break;
             }
         }
-        if (priv->suspended_count >= active ||
-            !atomic_load_explicit(&vm->running, memory_order_acquire)) {
+        if (all_parked || !atomic_load_explicit(&vm->running, memory_order_acquire)) {
             break;
         }
-        pthread_cond_wait(&priv->suspend_cond, &priv->state_lock);
+        semaphore_wait(priv->suspend_ack);
     }
-    pthread_mutex_unlock(&priv->state_lock);
     flush_block_devices(vm);
 }
 
@@ -1507,9 +1610,14 @@ void vmm_resume(vmm_machine_t *vm) {
         }
     }
     pthread_mutex_lock(&priv->state_lock);
-    atomic_store_explicit(&vm->suspended, false, memory_order_release);
+    atomic_store_explicit(&vm->suspended, false, memory_order_seq_cst);
     pthread_cond_broadcast(&priv->suspend_cond);
     pthread_mutex_unlock(&priv->state_lock);
+    for (uint32_t i = 0; i < vm->cpu_count; i++) {
+        if (atomic_exchange_explicit(&priv->cpu_suspended_epoch[i], 0, memory_order_acq_rel) != 0) {
+            semaphore_signal(priv->resume_sem[i]);
+        }
+    }
 
     vmm_timer_sync_all(priv);
 }
@@ -1525,6 +1633,8 @@ void vmm_destroy(vmm_machine_t *vm) {
             vm->virtio_devs[i] = NULL;
         }
     }
+
+    vmm_native_destroy(vm);
 
     gicv2_destroy(priv->gic);
     pl011_destroy(priv->uart);
@@ -1544,6 +1654,12 @@ void vmm_destroy(vmm_machine_t *vm) {
     }
     cpu_pool_destroy(vm);
 
+    if (priv->semaphores_created) {
+        for (uint32_t i = 0; i < VMM_MAX_VCPUS; i++) {
+            semaphore_destroy(mach_task_self(), priv->resume_sem[i]);
+        }
+        semaphore_destroy(mach_task_self(), priv->suspend_ack);
+    }
     for (uint32_t i = 0; i < VMM_MAX_VCPUS; i++) {
         pthread_cond_destroy(&priv->wfi_cond[i]);
         pthread_mutex_destroy(&priv->wfi_lock[i]);

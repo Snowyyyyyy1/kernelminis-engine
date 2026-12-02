@@ -540,6 +540,15 @@ static uint64_t pack_spsr(const vcpu_t *cpu) {
 
 static void take_exception(vcpu_t *cpu, uint64_t vector, uint32_t esr, uint64_t far, uint64_t elr,
                            bool sync, bool to_el2) {
+    if (cpu->user_only) {
+        cpu->exit = (vcpu_exit_t){
+            .far = far,
+            .esr = esr,
+            .kind = sync ? VCPU_EXIT_SYNC : VCPU_EXIT_IRQ,
+        };
+        cpu->pc = elr;
+        return;
+    }
     uint64_t spsr = pack_spsr(cpu);
     bool lower = cpu->el == 0 || (to_el2 && cpu->world == VCPU_WORLD_GUEST);
     uint64_t off = vector + (lower ? 0x400ULL : (cpu->spsel ? 0x200ULL : 0x000ULL));
@@ -762,6 +771,7 @@ void vcpu_destroy(vcpu_t *cpu) {
     free(ic->stats);
 #endif
     free(ic->jit_work);
+    free(ic->step_page);
     free(ic);
     for (uint32_t i = 0; i < VCPU_CTX_COUNT; ++i) {
         free(cpu->mmu_ctx[i]);
@@ -2929,7 +2939,8 @@ const ir_insn_t *cpu_fast_resolve(vcpu_t *cpu) {
     cpu_icache_t *ic = (cpu_icache_t *)cpu->icache;
     ic->cur_page = NULL;
 
-    while (!atomic_load_explicit(&cpu->stop_requested, memory_order_acquire)) {
+    while (cpu->exit.kind == VCPU_EXIT_NONE &&
+           !atomic_load_explicit(&cpu->stop_requested, memory_order_acquire)) {
         if (__builtin_expect(cpu_jit_stale(cpu), 0)) {
             cpu_jit_sync(cpu);
         }
@@ -2939,6 +2950,9 @@ const ir_insn_t *cpu_fast_resolve(vcpu_t *cpu) {
         uint32_t irq = vcpu_irq_deliverable(cpu);
         if (irq != 0) {
             take_exception(cpu, 0x80ULL, 0, 0, cpu->pc, false, (irq & cpu->irq_force) != 0);
+            if (cpu->user_only) {
+                break;
+            }
         }
 
         if (__builtin_expect((cpu->pc & 3ULL) != 0, 0)) {
@@ -3016,4 +3030,66 @@ vcpu_stop_reason_t vcpu_run(vcpu_t *cpu) {
     cpu_fp_leave_guest(cpu);
     cpu_qs_park(cpu);
     return cpu->stop_reason != VCPU_STOP_NONE ? cpu->stop_reason : VCPU_STOP_SUSPEND;
+}
+
+static void op_step(vcpu_t *cpu, const ir_insn_t *ir, softtlb_entry_t *tlb_r, softtlb_entry_t *tlb_w) {
+    (void)tlb_r;
+    (void)tlb_w;
+    cpu->pc = cpu_ir_pc(cpu, ir);
+}
+
+static void step_insn(vcpu_t *cpu, uint32_t word) {
+    cpu_icache_t *ic = (cpu_icache_t *)cpu->icache;
+    ir_page_t *pg = ic->step_page;
+    uint32_t idx = (uint32_t)(cpu->pc & VMM_PAGE_MASK) >> 2;
+    uint32_t targets[IR_PAGE_INSNS / 32] = {0};
+    pg->insns[idx + 1U] = (ir_insn_t){.handler = op_step};
+    predecode_insn(word, pg, idx, targets);
+    ir_insn_t *ir = &pg->insns[idx];
+    if (ir->flags & IR_FLAG_INPAGE) {
+        ir->flags &= (uint8_t)~IR_FLAG_INPAGE;
+        ir->simm = (ir->target_ir - pg->insns) * 4;
+    }
+
+    cpu->exec_epoch++;
+    cpu->ras_epoch++;
+    cpu->backedge_budget = BACKEDGE_BUDGET_INIT;
+    ic->cur_page = pg;
+    ic->cur_gen = 1;
+    ic->cur_va = cpu->pc & ~(uint64_t)VMM_PAGE_MASK;
+    ic->cur_exec_epoch = 0;
+    ir->handler(cpu, ir, cpu->tlb[SOFTTLB_EL0_R], cpu->tlb[SOFTTLB_EL0_W]);
+    ic->cur_page = NULL;
+    cpu->ras_epoch++;
+    if (cpu->exit.kind == VCPU_EXIT_NONE) {
+        vcpu_raise_exception(cpu, (0x32U << 26) | (1U << 25) | (1U << 24) | 0x22U, 0, cpu->pc);
+    }
+}
+
+void vcpu_step(vcpu_t *cpu) {
+    cpu_icache_t *ic = (cpu_icache_t *)cpu->icache;
+    if (!ic->step_page) {
+        if (posix_memalign((void **)&ic->step_page, POOL_SLOT_BYTES, sizeof(ir_page_t)) != 0) {
+            abort();
+        }
+        memset(ic->step_page, 0, sizeof(ir_page_t));
+        atomic_store_explicit(&ic->step_page->gen, 1, memory_order_relaxed);
+    }
+    ic->cur_page = NULL;
+    cpu_qs_unpark(cpu);
+    mmu_translation_t tr;
+    bool cacheable;
+    if (vcpu_irq_deliverable(cpu) != 0) {
+        take_exception(cpu, 0x80ULL, 0, 0, cpu->pc, false, false);
+    } else if ((cpu->pc & 3ULL) != 0) {
+        vcpu_raise_exception(cpu, (0x22U << 26) | (1U << 25), cpu->pc, cpu->pc);
+    } else if (!mmu_translate_exec(cpu, cpu->pc & ~(uint64_t)VMM_PAGE_MASK, cpu->el, &tr, &cacheable)) {
+        vcpu_raise_abort(cpu, cpu->pc, &tr, false, cpu->pc, true);
+    } else {
+        ic->step_page->hva_page = tr.hva;
+        ic->step_page->pa_page = tr.pa & ~(uint64_t)VMM_PAGE_MASK;
+        step_insn(cpu, __atomic_load_n((const uint32_t *)(tr.hva + (cpu->pc & VMM_PAGE_MASK)), __ATOMIC_ACQUIRE));
+    }
+    cpu_fp_leave_guest(cpu);
+    cpu_qs_park(cpu);
 }

@@ -25,6 +25,8 @@ jobs:
       version: ${{ steps.resolve.outputs.version }}
       guest-tag: ${{ steps.resolve.outputs.guest-tag }}
       guest-exists: ${{ steps.resolve.outputs.guest-exists }}
+      kernel-tag: ${{ steps.resolve.outputs.kernel-tag }}
+      kernel-exists: ${{ steps.resolve.outputs.kernel-exists }}
       binary-tag: ${{ steps.resolve.outputs.binary-tag }}
       binary-exists: ${{ steps.resolve.outputs.binary-exists }}
     steps:
@@ -71,11 +73,41 @@ jobs:
         env:
           GUEST_TAG: ${{ needs.resolve.outputs.guest-tag }}
 
+  kernel:
+    needs: resolve
+    if: needs.resolve.outputs.kernel-exists != 'true'
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 60
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Install Dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y bc bison clang flex libc6-dev lld llvm make perl python3
+
+      - name: Build Kernel
+        run: go run ./internal/cmd/build_kernel
+
+      - name: Publish Kernel
+        run: |
+          gh release create "$KERNEL_TAG" build/vmlinux build/asm/host.h --target "$GITHUB_SHA" \
+            --title "$KERNEL_TAG" --notes "vmlinux $(git rev-parse --short HEAD)" --prerelease
+        env:
+          KERNEL_TAG: ${{ needs.resolve.outputs.kernel-tag }}
+
   release:
     needs:
       - resolve
       - guest
-    if: ${{ always() && needs.resolve.result == 'success' && (needs.guest.result == 'success' || needs.guest.result == 'skipped') }}
+      - kernel
+    if: ${{ always() && needs.resolve.result == 'success' && (needs.guest.result == 'success' || needs.guest.result == 'skipped') && (needs.kernel.result == 'success' || needs.kernel.result == 'skipped') }}
     runs-on: macos-26
     timeout-minutes: 60
     steps:
@@ -91,29 +123,33 @@ jobs:
         if: needs.resolve.outputs.binary-exists != 'true'
         run: |
           gh release download "$GUEST_TAG" --pattern initramfs.cpio.gz --dir build
+          gh release download "$KERNEL_TAG" --pattern vmlinux --dir build
+          gh release download "$KERNEL_TAG" --pattern host.h --dir build/asm
           go run ./internal/cmd/build_libswipterm
         env:
           GUEST_TAG: ${{ needs.resolve.outputs.guest-tag }}
+          KERNEL_TAG: ${{ needs.resolve.outputs.kernel-tag }}
 
       - name: Download Binary
         if: needs.resolve.outputs.binary-exists == 'true'
         run: |
-          gh release download "$BINARY_TAG" --pattern LibSwipterm.xcframework.zip --dir build
+          gh release download "$BINARY_TAG" --pattern '*.xcframework.zip' --dir build
           ditto -x -k build/LibSwipterm.xcframework.zip Frameworks
+          ditto -x -k build/LibSwiptermKernel.xcframework.zip Frameworks
         env:
           BINARY_TAG: ${{ needs.resolve.outputs.binary-tag }}
 
       - name: Test Package
         run: |
           swift build
-          xcodebuild build -quiet -scheme SwiptermKit -destination 'generic/platform=iOS'
-          xcodebuild build -quiet -scheme SwiptermKit -destination 'generic/platform=iOS Simulator' ARCHS=arm64
+          xcodebuild build -quiet -scheme SwiptermKit-Package -destination 'generic/platform=iOS'
+          xcodebuild build -quiet -scheme SwiptermKit-Package -destination 'generic/platform=iOS Simulator' ARCHS=arm64
 
       - name: Publish Binary
         if: needs.resolve.outputs.binary-exists != 'true'
         run: |
-          gh release create "$BINARY_TAG" build/LibSwipterm.xcframework.zip --target "$GITHUB_SHA" \
-            --title "$BINARY_TAG" --notes "LibSwipterm $(git rev-parse --short HEAD)" --prerelease
+          gh release create "$BINARY_TAG" build/LibSwipterm.xcframework.zip build/LibSwiptermKernel.xcframework.zip \
+            --target "$GITHUB_SHA" --title "$BINARY_TAG" --notes "LibSwipterm $(git rev-parse --short HEAD)" --prerelease
         env:
           BINARY_TAG: ${{ needs.resolve.outputs.binary-tag }}
 

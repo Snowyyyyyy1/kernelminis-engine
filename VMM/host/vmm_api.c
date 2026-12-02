@@ -4,6 +4,7 @@
 #include "host_internal.h"
 #include "network.h"
 #include "../board/machine.h"
+#include "../../Kernel/runtime/swipterm_kernel.h"
 
 #include <CommonCrypto/CommonDigest.h>
 #include <dispatch/dispatch.h>
@@ -41,6 +42,7 @@ enum {
     RECLAIM_WINDOW_INTERVALS = 12,
     RECLAIM_BUSY_THRESHOLD_PER_MILLE = 5,
     RECLAIM_RPC_TIMEOUT_SEC = 10,
+    RECLAIM_PRESSURE_COOLDOWN_SEC = 30,
     MAX_DEV_READ_CHUNK = 1024 * 1024,
     FS_READ_CHUNK_SIZE = 1024 * 1024,
     FS_WRITE_CHUNK_SIZE = 4 * 1024 * 1024,
@@ -373,11 +375,11 @@ struct swipterm_runtime {
     dispatch_source_t pressure_source;
     _Atomic uint64_t reclaim_dirty_gen;
     _Atomic bool reclaim_arm_queued;
-    _Atomic bool reclaim_urgent_queued;
     bool reclaim_stopped;
     bool reclaim_timer_active;
     bool reclaim_reset_compact;
     bool reclaim_have_sample;
+    uint64_t reclaim_next_pressure_ns;
     uint64_t reclaim_prev_wall_ns;
     uint64_t reclaim_prev_vcpu_ns;
     uint64_t reclaim_busy_win[RECLAIM_WINDOW_INTERVALS];
@@ -388,7 +390,7 @@ struct swipterm_runtime {
     size_t reclaim_win_count;
 };
 
-static void reclaim_mark_dirty(swipterm_runtime *rt);
+static void reclaim_mark_dirty(void *ctx);
 
 static bool guest_has_capability(swipterm_runtime *rt, uint32_t capability) {
     pthread_mutex_lock(&rt->state_lock);
@@ -1853,7 +1855,7 @@ static void *control_rx_main(void *arg) {
     return NULL;
 }
 
-static void vmm_on_halt(void *ctx) {
+static void vmm_on_halt(void *ctx, bool reboot) {
     swipterm_runtime *rt = ctx;
     atomic_store(&rt->vm_powered_off, true);
     bool first = !atomic_exchange(&rt->halted, true);
@@ -1873,6 +1875,9 @@ static void vmm_on_halt(void *ctx) {
         pthread_mutex_lock(&rt->state_lock);
         halt_info_t info = rt->halt_info;
         pthread_mutex_unlock(&rt->state_lock);
+        if (info.reason == SWIPTERM_HALT_NONE) {
+            info.reason = reboot ? SWIPTERM_HALT_REBOOT : SWIPTERM_HALT_POWER_OFF;
+        }
         rt->callbacks.halt(rt->callbacks.context, info.reason, info.wait_status);
     }
 }
@@ -1889,7 +1894,7 @@ static void reclaim_reset_tracker(swipterm_runtime *rt) {
     rt->reclaim_win_count = 0;
 }
 
-static int reclaim_execute_on_queue(swipterm_runtime *rt, bool aggressive) {
+static int reclaim_execute_on_queue(swipterm_runtime *rt, uint32_t flags) {
     if (!rt->vm || rt->reclaim_stopped || atomic_load(&rt->shutting_down) ||
         atomic_load_explicit(&rt->vm->suspended, memory_order_acquire)) {
         return 0;
@@ -1897,8 +1902,7 @@ static int reclaim_execute_on_queue(swipterm_runtime *rt, bool aggressive) {
 
     int status = 0;
     if (guest_has_capability(rt, SWIPTERMD_CAP_RECLAIM)) {
-        uint32_t flags = aggressive ? SWIPTERMD_RECLAIM_AGGRESSIVE : 0;
-        if (rt->reclaim_reset_compact) {
+        if ((flags & SWIPTERMD_RECLAIM_IDLE) != 0 && rt->reclaim_reset_compact) {
             flags |= SWIPTERMD_RECLAIM_RESET_COMPACT;
             rt->reclaim_reset_compact = false;
         }
@@ -1921,7 +1925,7 @@ static int reclaim_execute_on_queue(swipterm_runtime *rt, bool aggressive) {
     }
 
     if (rt->vm && !rt->reclaim_stopped && !atomic_load(&rt->shutting_down)) {
-        cpu_pool_reclaim(rt->vm->cpu_pool, aggressive);
+        cpu_pool_reclaim(rt->vm->cpu_pool, (flags & SWIPTERMD_RECLAIM_AGGRESSIVE) != 0);
     }
     return status;
 }
@@ -1942,15 +1946,30 @@ static void reclaim_arm_on_queue(void *ctx) {
     }
 }
 
-static void reclaim_urgent_on_queue(void *ctx) {
+static void reclaim_pressure_on_queue(void *ctx) {
     swipterm_runtime *rt = ctx;
-    atomic_store_explicit(&rt->reclaim_urgent_queued, false, memory_order_release);
-    (void)reclaim_execute_on_queue(rt, false);
+    if (!rt || !rt->pressure_source || rt->reclaim_stopped) {
+        return;
+    }
+    unsigned long mask = dispatch_source_get_data(rt->pressure_source);
+    if ((mask & DISPATCH_MEMORYPRESSURE_NORMAL) != 0) {
+        rt->reclaim_next_pressure_ns = 0;
+        return;
+    }
+    if ((mask & DISPATCH_MEMORYPRESSURE_CRITICAL) == 0) {
+        return;
+    }
+    uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    if (now < rt->reclaim_next_pressure_ns) {
+        return;
+    }
+    rt->reclaim_next_pressure_ns = now + (uint64_t)RECLAIM_PRESSURE_COOLDOWN_SEC * NSEC_PER_SEC;
+    (void)reclaim_execute_on_queue(rt, 0);
 }
 
 static void reclaim_aggressive_on_queue(void *ctx) {
     swipterm_runtime *rt = ctx;
-    (void)reclaim_execute_on_queue(rt, true);
+    (void)reclaim_execute_on_queue(rt, SWIPTERMD_RECLAIM_AGGRESSIVE);
 }
 
 static void reclaim_on_tick(void *ctx) {
@@ -2003,7 +2022,7 @@ static void reclaim_on_tick(void *ctx) {
     }
 
     uint64_t gen_before = atomic_load_explicit(&rt->reclaim_dirty_gen, memory_order_acquire);
-    int more = reclaim_execute_on_queue(rt, false);
+    int more = reclaim_execute_on_queue(rt, SWIPTERMD_RECLAIM_IDLE);
     if (rt->vm && !rt->reclaim_stopped) {
         rt->reclaim_prev_wall_ns = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
         rt->reclaim_prev_vcpu_ns = vmm_sample_cpu_time_ns(rt->vm);
@@ -2015,29 +2034,14 @@ static void reclaim_on_tick(void *ctx) {
     }
 }
 
-static void reclaim_mark_dirty(swipterm_runtime *rt) {
+static void reclaim_mark_dirty(void *ctx) {
+    swipterm_runtime *rt = ctx;
     if (!rt || atomic_load(&rt->shutting_down)) {
         return;
     }
     atomic_fetch_add_explicit(&rt->reclaim_dirty_gen, 1, memory_order_acq_rel);
     if (rt->reclaim_queue && !atomic_exchange_explicit(&rt->reclaim_arm_queued, true, memory_order_acq_rel)) {
         dispatch_async_f(rt->reclaim_queue, rt, reclaim_arm_on_queue);
-    }
-}
-
-static void vmm_on_disk_growth(void *ctx) {
-    swipterm_runtime *rt = ctx;
-    if (!rt || atomic_load(&rt->shutting_down)) {
-        return;
-    }
-    reclaim_mark_dirty(rt);
-
-    task_vm_info_data_t info = {0};
-    mach_msg_type_number_t count = TASK_VM_INFO_COUNT;
-    if (task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&info, &count) == KERN_SUCCESS &&
-        info.limit_bytes_remaining > 0 && info.limit_bytes_remaining < cpu_host_profile()->host_reserve &&
-        rt->reclaim_queue && !atomic_exchange_explicit(&rt->reclaim_urgent_queued, true, memory_order_acq_rel)) {
-        dispatch_async_f(rt->reclaim_queue, rt, reclaim_urgent_on_queue);
     }
 }
 
@@ -2056,10 +2060,10 @@ static void reclaim_init(swipterm_runtime *rt) {
     }
     rt->pressure_source = dispatch_source_create(
         DISPATCH_SOURCE_TYPE_MEMORYPRESSURE, 0,
-        DISPATCH_MEMORYPRESSURE_WARN | DISPATCH_MEMORYPRESSURE_CRITICAL, rt->reclaim_queue);
+        DISPATCH_MEMORYPRESSURE_NORMAL | DISPATCH_MEMORYPRESSURE_CRITICAL, rt->reclaim_queue);
     if (rt->pressure_source) {
         dispatch_set_context(rt->pressure_source, rt);
-        dispatch_source_set_event_handler_f(rt->pressure_source, reclaim_aggressive_on_queue);
+        dispatch_source_set_event_handler_f(rt->pressure_source, reclaim_pressure_on_queue);
         dispatch_resume(rt->pressure_source);
     }
     if (atomic_load_explicit(&rt->reclaim_dirty_gen, memory_order_acquire) != 0) {
@@ -2205,6 +2209,11 @@ static void compute_snapshot_key(const uint8_t initramfs_digest[CC_SHA256_DIGEST
     CC_SHA256_Final(key, &ctx);
 }
 
+static void format_cmdline(char *cmdline, size_t size, uint32_t page_size) {
+    snprintf(cmdline, size, "console=ttyAMA0 earlycon quiet panic=-1 page_reporting.page_reporting_order=%u",
+             page_size == KERNEL_PAGE_16K ? 2U : 4U);
+}
+
 static int host_error(int rc) {
     switch (rc) {
     case 0:
@@ -2345,6 +2354,70 @@ static void discard_machine(swipterm_runtime *rt) {
     pthread_mutex_unlock(&rt->state_lock);
 }
 
+static int machine_error(int err) {
+    switch (err) {
+    case EWOULDBLOCK:
+        return -LINUX_EBUSY;
+    case ENOMEM:
+        return -LINUX_ENOMEM;
+    case EINVAL:
+        return -LINUX_EINVAL;
+    case ENOEXEC:
+        return -LINUX_ENOEXEC;
+    default:
+        return -LINUX_EIO;
+    }
+}
+
+static int boot_native_machine(swipterm_runtime *rt, const swipterm_kernel *kernel, const char *disk_path,
+                               const char **reason) {
+    uint8_t digest[CC_SHA256_DIGEST_LENGTH];
+    uint8_t *initrd = NULL;
+    size_t initrd_size = 0;
+    int rc = initramfs_get(digest, NULL, 0, &initrd, &initrd_size);
+    if (rc < 0) {
+        return rc;
+    }
+    char cmdline[256];
+    format_cmdline(cmdline, sizeof(cmdline), ((kernel->tcr_el1 >> 14) & 3U) == 2U ? KERNEL_PAGE_16K : KERNEL_PAGE_4K);
+    const vmm_config_t cfg = {
+        .ram_size = default_ram_size(),
+        .cpu_count = default_cpu_count(),
+        .native_kernel = kernel,
+        .initramfs = initrd,
+        .initramfs_size = initrd_size,
+        .root_disk_path = disk_path,
+        .cmdline = cmdline,
+        .network = rt->network,
+        .callback_ctx = rt,
+        .on_halt = vmm_on_halt,
+        .on_disk_growth = reclaim_mark_dirty,
+    };
+    atomic_store(&rt->booting, true);
+    int err = 0;
+    rt->vm = vmm_create(&cfg, &err);
+    free(initrd);
+    if (!rt->vm) {
+        *reason = "the native kernel could not be initialized";
+        return machine_error(err);
+    }
+    rc = start_machine(rt, NULL);
+    if (rc == 0) {
+        rc = connect_guest(rt);
+        if (!atomic_load(&rt->shutting_down) && (rc == -LINUX_EIO || rc == -LINUX_ETIMEDOUT)) {
+            *reason = rc == -LINUX_EIO ? "the native kernel stopped during initialization"
+                                       : "the native kernel timed out during initialization";
+            rc = -LINUX_ENOEXEC;
+        }
+    }
+    if (rc < 0) {
+        discard_machine(rt);
+        return rc;
+    }
+    atomic_store(&rt->booting, false);
+    return 0;
+}
+
 static int boot_machine(swipterm_runtime *rt, const swipterm_options *options, boot_plan_t *plan,
                         const char *disk_path, const char *cmdline) {
     uint8_t initramfs_digest[CC_SHA256_DIGEST_LENGTH];
@@ -2360,7 +2433,7 @@ static int boot_machine(swipterm_runtime *rt, const swipterm_options *options, b
         .network = rt->network,
         .callback_ctx = rt,
         .on_halt = vmm_on_halt,
-        .on_disk_growth = vmm_on_disk_growth,
+        .on_disk_growth = reclaim_mark_dirty,
     };
     char snapshot_buf[1024];
     int snapshot_len = snprintf(snapshot_buf, sizeof(snapshot_buf), "%s/.preboot_snapshot", options->root_path);
@@ -2409,10 +2482,7 @@ static int boot_machine(swipterm_runtime *rt, const swipterm_options *options, b
             free(initrd);
             if (!rt->vm) {
                 if (err == EWOULDBLOCK || err == ENOMEM || err == EINVAL || atomic_load(&rt->shutting_down)) {
-                    return err == EWOULDBLOCK ? -LINUX_EBUSY
-                           : err == ENOMEM    ? -LINUX_ENOMEM
-                           : err == EINVAL    ? -LINUX_EINVAL
-                                              : -LINUX_EIO;
+                    return machine_error(err);
                 }
                 boot_plan_fail(plan, "could not be loaded into guest memory");
                 return -LINUX_ENOEXEC;
@@ -2452,7 +2522,9 @@ int swipterm_boot(const swipterm_options *options, swipterm_runtime **runtime_ou
         *error_message = NULL;
     }
     if (!options || !options->root_path || !options->network || !runtime_out ||
-        (options->kernel != SWIPTERM_KERNEL_INSTALLED && options->kernel != SWIPTERM_KERNEL_RELEASE) ||
+        (options->kernel != SWIPTERM_KERNEL_INSTALLED && options->kernel != SWIPTERM_KERNEL_RELEASE &&
+         options->kernel != SWIPTERM_KERNEL_NATIVE) ||
+        (options->kernel == SWIPTERM_KERNEL_NATIVE && !options->native_kernel) ||
         (options->kernel == SWIPTERM_KERNEL_RELEASE && (!options->kernel_release || !options->kernel_release[0]))) {
         return -LINUX_EINVAL;
     }
@@ -2494,15 +2566,22 @@ int swipterm_boot(const swipterm_options *options, swipterm_runtime **runtime_ou
         return rc;
     }
     boot_plan_t *plan = NULL;
-    rc = host_error(boot_plan_resolve(disk_fd, options->kernel, options->kernel_release, &plan));
-    char cmdline[2048];
-    if (rc == 0) {
-        snprintf(cmdline, sizeof(cmdline), "console=ttyAMA0 earlycon quiet panic=-1 page_reporting.page_reporting_order=%u",
-                 boot_plan_page_size(plan) == KERNEL_PAGE_16K ? 2U : 4U);
-        rc = boot_machine(rt, options, plan, disk_path, cmdline);
+    const char *reason = NULL;
+    if (options->kernel == SWIPTERM_KERNEL_NATIVE) {
+        rc = boot_native_machine(rt, options->native_kernel, disk_path, &reason);
+    } else {
+        rc = host_error(boot_plan_resolve(disk_fd, options->kernel, options->kernel_release, &plan));
+        if (rc == 0) {
+            char cmdline[256];
+            format_cmdline(cmdline, sizeof(cmdline), boot_plan_page_size(plan));
+            rc = boot_machine(rt, options, plan, disk_path, cmdline);
+        }
+        if (rc == -LINUX_ENOEXEC) {
+            reason = boot_plan_reason(plan);
+        }
     }
     if (rc == -LINUX_ENOEXEC && error_message) {
-        *error_message = strdup(boot_plan_reason(plan));
+        *error_message = strdup(reason);
     }
     boot_plan_free(plan);
     close(disk_fd);

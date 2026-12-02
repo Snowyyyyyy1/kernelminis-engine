@@ -82,14 +82,16 @@ static bool write_cgroup_reclaim(const char *path, uint64_t bytes) {
     return rc == len || (rc < 0 && err == EAGAIN);
 }
 
-static int32_t run_reclaim_pass(bool aggressive, bool *compacted_io) {
+static int32_t run_reclaim_pass(uint32_t flags, bool *compacted_io) {
+    bool aggressive = (flags & SWIPTERMD_RECLAIM_AGGRESSIVE) != 0;
+    bool idle = !aggressive && (flags & SWIPTERMD_RECLAIM_IDLE) != 0;
     uint64_t total = 0, before = 0;
     if (!read_meminfo(&total, &before))
         return 0;
 
     uint64_t floor = aggressive ? RECLAIM_AGGRESSIVE_FLOOR_BYTES : RECLAIM_FLOOR_BYTES;
     if (before <= floor) {
-        if (!*compacted_io) {
+        if ((aggressive || idle) && !*compacted_io) {
             (void)write_file(AT_FDCWD, "/proc/sys/vm/compact_memory", "1\n", 0, 0);
             *compacted_io = true;
         }
@@ -110,24 +112,24 @@ static int32_t run_reclaim_pass(bool aggressive, bool *compacted_io) {
     bool used_cgroup = write_cgroup_reclaim("/sys/fs/cgroup/memory.reclaim", bytes) ||
                        write_cgroup_reclaim("/sys/fs/cgroup/machine/memory.reclaim", bytes);
     if (!used_cgroup) {
-        if (!aggressive)
-            sync();
-        (void)write_file(AT_FDCWD, "/proc/sys/vm/drop_caches", "3\n", 0, 0);
-        (void)write_file(AT_FDCWD, "/proc/sys/vm/compact_memory", "1\n", 0, 0);
-        *compacted_io = true;
+        if (aggressive || (idle && !*compacted_io)) {
+            if (!aggressive)
+                sync();
+            (void)write_file(AT_FDCWD, "/proc/sys/vm/drop_caches", "3\n", 0, 0);
+            (void)write_file(AT_FDCWD, "/proc/sys/vm/compact_memory", "1\n", 0, 0);
+            *compacted_io = true;
+        }
         return 0;
     }
 
-    (void)write_file(AT_FDCWD, "/proc/sys/vm/compact_memory", "1\n", 0, 0);
-    *compacted_io = true;
-
-    if (aggressive)
-        return 0;
-
     uint64_t after = 0;
-    if (!read_meminfo(&total, &after))
-        return 0;
-    return (after > floor && before > after && (before - after) >= RECLAIM_MIN_PROGRESS_BYTES) ? 1 : 0;
+    bool more = idle && read_meminfo(&total, &after) && after > floor && before > after &&
+                (before - after) >= RECLAIM_MIN_PROGRESS_BYTES;
+    if (aggressive || (idle && !more && !*compacted_io)) {
+        (void)write_file(AT_FDCWD, "/proc/sys/vm/compact_memory", "1\n", 0, 0);
+        *compacted_io = true;
+    }
+    return more ? 1 : 0;
 }
 
 static void *reclaim_worker_main(void *arg) {
@@ -136,13 +138,13 @@ static void *reclaim_worker_main(void *arg) {
     (void)pthread_setschedparam(pthread_self(), SCHED_IDLE, &param);
 
     pthread_mutex_lock(&g_reclaim_lock);
-    bool aggressive = (g_reclaim_flags & SWIPTERMD_RECLAIM_AGGRESSIVE) != 0;
+    uint32_t flags = g_reclaim_flags;
     bool compacted = g_reclaim_compacted;
     pthread_mutex_unlock(&g_reclaim_lock);
 
-    if (aggressive)
+    if ((flags & SWIPTERMD_RECLAIM_AGGRESSIVE) != 0)
         sync();
-    int32_t res = run_reclaim_pass(aggressive, &compacted);
+    int32_t res = run_reclaim_pass(flags, &compacted);
 
     pthread_mutex_lock(&g_reclaim_lock);
     g_reclaim_compacted = compacted;
@@ -197,7 +199,7 @@ void reclaim_shutdown(void) {
 
 void reclaim_for_suspend(void) {
     bool compacted = false;
-    (void)run_reclaim_pass(true, &compacted);
+    (void)run_reclaim_pass(SWIPTERMD_RECLAIM_AGGRESSIVE, &compacted);
 }
 
 void reclaim_handle_req(uint32_t req_id, const uint8_t *body, uint32_t len) {
@@ -215,10 +217,9 @@ void reclaim_handle_req(uint32_t req_id, const uint8_t *body, uint32_t len) {
     if (g_reclaim_efd < 0) {
         bool compacted = g_reclaim_compacted;
         pthread_mutex_unlock(&g_reclaim_lock);
-        bool aggressive = (flags & SWIPTERMD_RECLAIM_AGGRESSIVE) != 0;
-        if (aggressive)
+        if ((flags & SWIPTERMD_RECLAIM_AGGRESSIVE) != 0)
             sync();
-        int32_t res = run_reclaim_pass(aggressive, &compacted);
+        int32_t res = run_reclaim_pass(flags, &compacted);
         pthread_mutex_lock(&g_reclaim_lock);
         g_reclaim_compacted = compacted;
         pthread_mutex_unlock(&g_reclaim_lock);

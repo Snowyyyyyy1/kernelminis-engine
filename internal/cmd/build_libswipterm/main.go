@@ -2,9 +2,7 @@ package main
 
 import (
 	"bytes"
-	"crypto/sha1"
 	"debug/buildinfo"
-	"encoding/hex"
 	"go/build"
 	"log"
 	"os"
@@ -19,7 +17,8 @@ import (
 	_ "github.com/sagernet/gomobile"
 	"github.com/sagernet/sing/common"
 	E "github.com/sagernet/sing/common/exceptions"
-	F "github.com/sagernet/sing/common/format"
+	"github.com/swipt-automation/SwiptermKit/internal/artifact"
+	"github.com/swipt-automation/SwiptermKit/internal/elf2macho"
 	"github.com/swipt-automation/SwiptermKit/internal/tool"
 
 	"golang.org/x/sync/errgroup"
@@ -33,14 +32,13 @@ const (
 	buildPath      = "build"
 	gomobilePath   = buildPath + "/gomobile/" + frameworkName + ".xcframework"
 	slicesPath     = buildPath + "/frameworks"
-	outputPath     = "Frameworks/" + frameworkName + ".xcframework"
-	archivePath    = buildPath + "/" + frameworkName + ".xcframework.zip"
 )
 
 type platform struct {
 	sdk               string
 	target            string
 	cpu               string
+	kernel            elf2macho.Platform
 	slice             string
 	bundlePlatform    string
 	minimumVersionKey string
@@ -53,6 +51,7 @@ var platforms = []platform{
 		sdk:               "macosx",
 		target:            "arm64-apple-macos" + macOSVersion,
 		cpu:               "apple-m1",
+		kernel:            elf2macho.PlatformMacOS,
 		slice:             "macos-arm64",
 		bundlePlatform:    "MacOSX",
 		minimumVersionKey: "LSMinimumSystemVersion",
@@ -63,6 +62,7 @@ var platforms = []platform{
 		sdk:               "iphoneos",
 		target:            "arm64-apple-ios" + iosVersion,
 		cpu:               "apple-a7",
+		kernel:            elf2macho.PlatformIOS,
 		slice:             "ios-arm64",
 		bundlePlatform:    "iPhoneOS",
 		minimumVersionKey: "MinimumOSVersion",
@@ -72,6 +72,7 @@ var platforms = []platform{
 		sdk:               "iphonesimulator",
 		target:            "arm64-apple-ios" + iosVersion + "-simulator",
 		cpu:               "apple-m1",
+		kernel:            elf2macho.PlatformIOSSimulator,
 		slice:             "ios-arm64-simulator",
 		bundlePlatform:    "iPhoneSimulator",
 		minimumVersionKey: "MinimumOSVersion",
@@ -123,6 +124,9 @@ func main() {
 	if err == nil {
 		err = assemble()
 	}
+	if err == nil {
+		err = buildKernel()
+	}
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -132,17 +136,25 @@ func prepareInputs() error {
 	if err := tool.Run(exec.Command("python3", "Tools/gen_a64/generate.py")); err != nil {
 		return err
 	}
-	const initramfsPath = buildPath + "/initramfs.cpio.gz"
-	if _, err := os.Stat(initramfsPath); err != nil {
-		files, lsErr := tool.Output(exec.Command("git", "ls-files", "-s", "--", "Guest", "internal/cmd/build_guest", "internal/tool"))
-		if lsErr != nil {
-			return lsErr
+	for _, input := range []struct {
+		artifact  artifact.Artifact
+		name      string
+		directory string
+	}{
+		{artifact.Guest, "initramfs.cpio.gz", buildPath},
+		{artifact.Kernel, "vmlinux", buildPath},
+		{artifact.Kernel, "host.h", buildPath + "/asm"},
+	} {
+		path := filepath.Join(input.directory, input.name)
+		if _, err := os.Stat(path); err == nil {
+			continue
 		}
-		hash := sha1.New()
-		hash.Write([]byte(F.ToString("blob ", len(files), "\x00", files)))
-		guestTag := "guest." + hex.EncodeToString(hash.Sum(nil))[:12]
-		if err := tool.Run(exec.Command("gh", "release", "download", guestTag, "--pattern", "initramfs.cpio.gz", "--dir", buildPath)); err != nil {
-			return E.Cause(err, "missing ", initramfsPath, " and download ", guestTag, " failed")
+		tag, err := input.artifact.Tag()
+		if err != nil {
+			return err
+		}
+		if err := tool.Run(exec.Command("gh", "release", "download", tag, "--pattern", input.name, "--dir", input.directory)); err != nil {
+			return E.Cause(err, "missing ", path, " and download ", tag, " failed")
 		}
 	}
 	const initramfsAsm = ".section __DATA,__const\n.globl _swipterm_initramfs\n.balign 8\n_swipterm_initramfs:\n.incbin \"build/initramfs.cpio.gz\"\n.globl _swipterm_initramfs_end\n_swipterm_initramfs_end:\n"
@@ -343,81 +355,109 @@ func bind() error {
 }
 
 func assemble() error {
-	libtool, err := tool.Output(exec.Command("xcrun", "--find", "libtool"))
+	err := os.RemoveAll(slicesPath)
 	if err != nil {
 		return err
 	}
-	err = os.RemoveAll(slicesPath)
-	if err != nil {
-		return err
-	}
-	createArguments := []string{"-create-xcframework"}
+	var frameworks []string
 	for _, platform := range platforms {
 		source := filepath.Join(gomobilePath, platform.slice, frameworkName+".framework", "Versions", "A")
-		framework, err := filepath.Abs(filepath.Join(slicesPath, platform.slice, frameworkName+".framework"))
-		if err != nil {
-			return err
-		}
-		contents := framework
-		resources := framework
-		if platform.versioned {
-			contents = filepath.Join(framework, "Versions", "A")
-			resources = filepath.Join(contents, "Resources")
-		}
-		err = os.MkdirAll(resources, 0o755)
-		if err != nil {
-			return err
-		}
-		err = tool.Run(exec.Command(libtool, "-static", "-no_warning_for_no_symbols", "-o", filepath.Join(contents, frameworkName),
-			filepath.Join(source, frameworkName), filepath.Join(buildPath, platform.sdk, "libvmm.a")))
-		if err != nil {
-			return err
-		}
-		for _, directory := range []string{"Headers", "Modules"} {
-			err = os.CopyFS(filepath.Join(contents, directory), os.DirFS(filepath.Join(source, directory)))
-			if err != nil {
-				return err
-			}
-		}
-		var plist bytes.Buffer
-		err = infoPlist.Execute(&plist, map[string]string{
-			"Name":              frameworkName,
-			"Platform":          platform.bundlePlatform,
-			"MinimumVersionKey": platform.minimumVersionKey,
-			"MinimumVersion":    platform.minimumVersion,
-		})
-		if err != nil {
-			return err
-		}
-		err = os.WriteFile(filepath.Join(resources, "Info.plist"), plist.Bytes(), 0o644)
-		if err != nil {
-			return err
-		}
-		if platform.versioned {
-			err = os.Symlink("A", filepath.Join(framework, "Versions", "Current"))
-			if err != nil {
-				return err
-			}
-			for _, name := range []string{frameworkName, "Headers", "Modules", "Resources"} {
-				err = os.Symlink(filepath.Join("Versions", "Current", name), filepath.Join(framework, name))
+		framework, err := createFramework(frameworkName, platform, []string{
+			filepath.Join(source, frameworkName), filepath.Join(buildPath, platform.sdk, "libvmm.a"),
+		}, func(contents string) error {
+			for _, directory := range []string{"Headers", "Modules"} {
+				err := os.CopyFS(filepath.Join(contents, directory), os.DirFS(filepath.Join(source, directory)))
 				if err != nil {
 					return err
 				}
 			}
+			return nil
+		})
+		if err != nil {
+			return err
 		}
-		createArguments = append(createArguments, "-framework", framework)
+		frameworks = append(frameworks, framework)
 	}
-	err = os.RemoveAll(outputPath)
+	return createXCFramework(frameworkName, frameworks)
+}
+
+// createFramework links objects into a static framework for platform under slicesPath, and lets
+// populate add Headers and Modules to its contents directory.
+func createFramework(name string, platform platform, objects []string, populate func(contents string) error) (string, error) {
+	libtool, err := tool.Output(exec.Command("xcrun", "--find", "libtool"))
+	if err != nil {
+		return "", err
+	}
+	framework, err := filepath.Abs(filepath.Join(slicesPath, platform.slice, name+".framework"))
+	if err != nil {
+		return "", err
+	}
+	contents := framework
+	resources := framework
+	if platform.versioned {
+		contents = filepath.Join(framework, "Versions", "A")
+		resources = filepath.Join(contents, "Resources")
+	}
+	err = os.MkdirAll(resources, 0o755)
+	if err != nil {
+		return "", err
+	}
+	err = tool.Run(exec.Command(libtool, append([]string{"-static", "-no_warning_for_no_symbols", "-o", filepath.Join(contents, name)}, objects...)...))
+	if err != nil {
+		return "", err
+	}
+	err = populate(contents)
+	if err != nil {
+		return "", err
+	}
+	var plist bytes.Buffer
+	err = infoPlist.Execute(&plist, map[string]string{
+		"Name":              name,
+		"Platform":          platform.bundlePlatform,
+		"MinimumVersionKey": platform.minimumVersionKey,
+		"MinimumVersion":    platform.minimumVersion,
+	})
+	if err != nil {
+		return "", err
+	}
+	err = os.WriteFile(filepath.Join(resources, "Info.plist"), plist.Bytes(), 0o644)
+	if err != nil {
+		return "", err
+	}
+	if platform.versioned {
+		err = os.Symlink("A", filepath.Join(framework, "Versions", "Current"))
+		if err != nil {
+			return "", err
+		}
+		for _, entry := range []string{name, "Headers", "Modules", "Resources"} {
+			err = os.Symlink(filepath.Join("Versions", "Current", entry), filepath.Join(framework, entry))
+			if err != nil {
+				return "", err
+			}
+		}
+	}
+	return framework, nil
+}
+
+// createXCFramework writes Frameworks/<name>.xcframework and its release archive in buildPath.
+func createXCFramework(name string, frameworks []string) error {
+	output := "Frameworks/" + name + ".xcframework"
+	archive := filepath.Join(buildPath, name+".xcframework.zip")
+	err := os.RemoveAll(output)
 	if err != nil {
 		return err
 	}
-	err = tool.Run(exec.Command("xcodebuild", append(createArguments, "-output", outputPath)...))
+	arguments := []string{"-create-xcframework"}
+	for _, framework := range frameworks {
+		arguments = append(arguments, "-framework", framework)
+	}
+	err = tool.Run(exec.Command("xcodebuild", append(arguments, "-output", output)...))
 	if err != nil {
 		return err
 	}
-	err = os.RemoveAll(archivePath)
+	err = os.RemoveAll(archive)
 	if err != nil {
 		return err
 	}
-	return tool.Run(exec.Command("ditto", "-c", "-k", "--norsrc", "--noextattr", "--keepParent", outputPath, archivePath))
+	return tool.Run(exec.Command("ditto", "-c", "-k", "--norsrc", "--noextattr", "--keepParent", output, archive))
 }

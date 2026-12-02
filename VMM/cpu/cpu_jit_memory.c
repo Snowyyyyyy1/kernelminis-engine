@@ -319,9 +319,6 @@ static bool jit_prepare_region(char **error_message) {
 #endif
 
 size_t cpu_jit_footprint(void) {
-    if (!atomic_load_explicit(&jit_region.available, memory_order_relaxed)) {
-        return 0;
-    }
     uint32_t region = cpu_host_profile()->jit_region_max;
     return region +
            (size_t)(region / JIT_BLOCK_BYTES) * (sizeof(cpu_jit_block_t) + sizeof(cpu_jit_patch_t)) +

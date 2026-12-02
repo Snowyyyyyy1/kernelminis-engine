@@ -11,6 +11,7 @@ typedef struct swipterm_process swipterm_process;
 typedef struct swipterm_terminal swipterm_terminal;
 typedef struct swipterm_invocation swipterm_invocation;
 typedef struct swipterm_network swipterm_network;
+struct swipterm_kernel;
 
 typedef struct swipterm_root_builder swipterm_root_builder;
 typedef struct swipterm_archive swipterm_archive;
@@ -79,6 +80,7 @@ typedef struct {
 typedef enum {
     SWIPTERM_KERNEL_INSTALLED = 0,
     SWIPTERM_KERNEL_RELEASE = 1,
+    SWIPTERM_KERNEL_NATIVE = 2,
 } swipterm_kernel_selection;
 
 typedef struct {
@@ -87,6 +89,7 @@ typedef struct {
     swipterm_callbacks callbacks;
     swipterm_kernel_selection kernel;
     const char *kernel_release;
+    const struct swipterm_kernel *native_kernel;
     swipterm_network *network;
 } swipterm_options;
 

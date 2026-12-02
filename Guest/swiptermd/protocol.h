@@ -91,6 +91,7 @@ enum {
 enum {
     SWIPTERMD_RECLAIM_AGGRESSIVE = 1U << 0,
     SWIPTERMD_RECLAIM_RESET_COMPACT = 1U << 1,
+    SWIPTERMD_RECLAIM_IDLE = 1U << 2,
 };
 
 enum {

@@ -3,6 +3,9 @@
 
 #include "machine.h"
 
+#include "../../Kernel/runtime/swipterm_kernel.h"
+
+#include <mach/mach.h>
 #include <pthread.h>
 #include <stdatomic.h>
 #include <stdbool.h>
@@ -97,7 +100,7 @@ typedef struct vmm_machine_priv {
     pl031_t *rtc;
 
     pthread_t threads[VMM_MAX_VCPUS];
-    bool thread_started[VMM_MAX_VCPUS];
+    _Atomic bool thread_started[VMM_MAX_VCPUS];
     bool thread_exited[VMM_MAX_VCPUS];
     uint64_t retired_vcpu_time_ns;
     _Atomic bool cpu_online[VMM_MAX_VCPUS];
@@ -110,11 +113,18 @@ typedef struct vmm_machine_priv {
 
     pthread_mutex_t state_lock;
     pthread_cond_t suspend_cond;
-    uint32_t suspended_count;
+    semaphore_t suspend_ack;
+    semaphore_t resume_sem[VMM_MAX_VCPUS];
+    bool semaphores_created;
+    _Atomic uint32_t suspend_epoch;
+    _Atomic uint32_t cpu_suspended_epoch[VMM_MAX_VCPUS];
     bool halt_notified;
     bool restored_from_snapshot;
     _Atomic vmm_preboot_phase_t preboot_phase;
     uint8_t snapshot_key[32];
+
+    swipterm_kernel_machine native_machine;
+    void *native_instance;
 
     vmm_timer_state_t timer;
 } vmm_machine_priv_t;
@@ -167,5 +177,20 @@ static inline void vmm_host_sev(void) {
 }
 
 void vmm_vcpu_wake(vmm_machine_t *vm, uint32_t cpu_id);
+bool vmm_vcpu_checkpoint(vcpu_t *cpu);
+bool vmm_vcpu_checkpoint_ext(vcpu_t *cpu, bool signal_context);
+void vmm_power_off(vmm_machine_t *vm, bool reboot);
+
+typedef enum vmm_cpu_on_result {
+    VMM_CPU_ON_SUCCESS,
+    VMM_CPU_ON_ALREADY_ON,
+    VMM_CPU_ON_FAILED,
+} vmm_cpu_on_result_t;
+
+vmm_cpu_on_result_t vmm_cpu_on(vmm_machine_t *vm, uint32_t cpu_id, uint64_t entry, uint64_t context);
+
+int vmm_native_create(vmm_machine_t *vm);
+void vmm_native_destroy(vmm_machine_t *vm);
+void vmm_native_reset(vcpu_t *cpu);
 
 #endif

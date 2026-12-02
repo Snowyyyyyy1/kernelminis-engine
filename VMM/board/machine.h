@@ -10,11 +10,14 @@
 #include <stddef.h>
 #include <stdint.h>
 
+struct swipterm_kernel;
+
 typedef struct vmm_config {
     size_t ram_size;
     uint32_t cpu_count;
     const void *kernel_image;
     size_t kernel_size;
+    const struct swipterm_kernel *native_kernel;
     const void *initramfs;
     size_t initramfs_size;
     const char *root_disk_path;
@@ -23,7 +26,7 @@ typedef struct vmm_config {
     const char *cmdline;
     swipterm_network *network;
     void *callback_ctx;
-    void (*on_halt)(void *ctx);
+    void (*on_halt)(void *ctx, bool reboot);
     void (*on_disk_growth)(void *ctx);
 } vmm_config_t;
 
@@ -45,16 +48,17 @@ struct vmm_machine {
     alignas(128) _Atomic bool running;
     _Atomic bool suspended;
     _Atomic uint64_t timer_base;
-    _Atomic uint64_t disk_io_bytes;
+    alignas(128) _Atomic uint64_t disk_io_bytes;
 
     virtio_dev_t *virtio_devs[VMM_VIRTIO_MMIO_SLOTS];
 
     void *callback_ctx;
-    void (*on_halt)(void *ctx);
+    void (*on_halt)(void *ctx, bool reboot);
     void (*on_disk_growth)(void *ctx);
 
     vmm_tlbi_t tlb_ring[VMM_TLB_RING];
     struct cpu_pool *cpu_pool;
+    const struct swipterm_kernel *native_kernel;
 };
 
 static inline void vmm_record_disk_io(vmm_machine_t *vm, size_t bytes) {

@@ -7,9 +7,9 @@
 
 const cpu_host_profile_t *cpu_host_profile(void) {
     static const cpu_host_profile_t profiles[] = {
-        {.pool_slots = 2048, .jit_region_max = 32U << 20, .host_reserve = 288ULL << 20},
-        {.pool_slots = 4096, .jit_region_max = 64U << 20, .host_reserve = 384ULL << 20},
-        {.pool_slots = POOL_SLOTS_MAX, .jit_region_max = 128U << 20, .host_reserve = 480ULL << 20},
+        {.pool_slots = 2048, .jit_region_max = 32U << 20, .host_reserve = 384ULL << 20},
+        {.pool_slots = 4096, .jit_region_max = 64U << 20, .host_reserve = 576ULL << 20},
+        {.pool_slots = POOL_SLOTS_MAX, .jit_region_max = 128U << 20, .host_reserve = 832ULL << 20},
     };
     uint64_t memsize = 0;
     size_t len = sizeof(memsize);
@@ -426,7 +426,6 @@ void cpu_pool_retire_ranges(cpu_pool_t *pool, const cpu_pa_range_t *ranges, size
     }
     pool_retire_stamp(pool, prev_tail);
     os_unfair_lock_unlock(&pool->lock);
-    cpu_pool_trim(pool, NULL);
 }
 
 void cpu_pool_reclaim(cpu_pool_t *pool, bool aggressive) {

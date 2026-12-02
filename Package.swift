@@ -7,11 +7,16 @@ let package = Package(
     platforms: [.iOS(.v15), .macOS(.v14)],
     products: [
         .library(name: "SwiptermKit", targets: ["SwiptermKit"]),
+        .library(name: "SwiptermKernel", targets: ["SwiptermKernel"]),
     ],
     targets: [
         .binaryTarget(
             name: "LibSwipterm",
             path: "Frameworks/LibSwipterm.xcframework"
+        ),
+        .binaryTarget(
+            name: "LibSwiptermKernel",
+            path: "Frameworks/LibSwiptermKernel.xcframework"
         ),
         .target(
             name: "CSwiptermKit",
@@ -26,6 +31,10 @@ let package = Package(
         .target(
             name: "SwiptermKit",
             dependencies: ["CSwiptermKit", "LibSwipterm"]
+        ),
+        .target(
+            name: "SwiptermKernel",
+            dependencies: ["SwiptermKit", "LibSwiptermKernel"]
         ),
     ]
 )

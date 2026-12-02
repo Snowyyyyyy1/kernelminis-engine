@@ -198,7 +198,9 @@ int fdt_build(const vmm_machine_t *vm, const vmm_config_t *config, uint64_t init
         fdt_prop(&w, "device_type", "cpu", sizeof("cpu"));
         fdt_prop(&w, "compatible", "arm,armv8", sizeof("arm,armv8"));
         fdt_prop_u32(&w, "reg", i);
-        fdt_prop(&w, "enable-method", "psci", sizeof("psci"));
+        if (!vm->native_kernel) {
+            fdt_prop(&w, "enable-method", "psci", sizeof("psci"));
+        }
         if (l1i_size != 0) {
             fdt_prop_u32(&w, "i-cache-size", l1i_size);
             fdt_prop_u32(&w, "i-cache-line-size", FDT_CACHE_LINE_SIZE);
@@ -224,11 +226,13 @@ int fdt_build(const vmm_machine_t *vm, const vmm_config_t *config, uint64_t init
     }
     buf_put_be32(&w.dt_struct, FDT_END_NODE);
 
-    fdt_begin_node(&w, "psci");
-    static const char psci_compat[] = "arm,psci-1.0\0arm,psci-0.2";
-    fdt_prop(&w, "compatible", psci_compat, sizeof(psci_compat));
-    fdt_prop(&w, "method", "smc", sizeof("smc"));
-    buf_put_be32(&w.dt_struct, FDT_END_NODE);
+    if (!vm->native_kernel) {
+        fdt_begin_node(&w, "psci");
+        static const char psci_compat[] = "arm,psci-1.0\0arm,psci-0.2";
+        fdt_prop(&w, "compatible", psci_compat, sizeof(psci_compat));
+        fdt_prop(&w, "method", "smc", sizeof("smc"));
+        buf_put_be32(&w.dt_struct, FDT_END_NODE);
+    }
 
     fdt_begin_node(&w, "apb-pclk");
     fdt_prop(&w, "compatible", "fixed-clock", sizeof("fixed-clock"));
@@ -254,16 +258,16 @@ int fdt_build(const vmm_machine_t *vm, const vmm_config_t *config, uint64_t init
         (uint32_t)(VMM_GICV_BASE >> 32), (uint32_t)VMM_GICV_BASE,
         (uint32_t)(VMM_GICV_SIZE >> 32), (uint32_t)VMM_GICV_SIZE,
     };
-    fdt_prop_cells(&w, "reg", gic_reg, 16);
-    uint32_t maint_irq[3] = {1, VMM_IRQ_GIC_MAINT - VMM_IRQ_PPI_BASE, (((1U << cpu_count) - 1U) << 8) | 4U};
-    fdt_prop_cells(&w, "interrupts", maint_irq, 3);
+    fdt_prop_cells(&w, "reg", gic_reg, vm->native_kernel ? 8 : 16);
+    if (!vm->native_kernel) {
+        uint32_t maint_irq[3] = {1, VMM_IRQ_GIC_MAINT - VMM_IRQ_PPI_BASE, (((1U << cpu_count) - 1U) << 8) | 4U};
+        fdt_prop_cells(&w, "interrupts", maint_irq, 3);
+    }
     fdt_prop_u32(&w, "phandle", FDT_PHANDLE_GIC);
     buf_put_be32(&w.dt_struct, FDT_END_NODE);
 
     fdt_begin_node(&w, "timer");
-    fdt_prop(&w, "compatible", "arm,armv8-timer", sizeof("arm,armv8-timer"));
-    fdt_prop(&w, "always-on", NULL, 0);
-    uint32_t ppi_flags = (((1U << cpu_count) - 1U) << 8) | 8U;
+    uint32_t ppi_flags = (((1U << cpu_count) - 1U) << 8) | (vm->native_kernel ? 4U : 8U);
     uint32_t timer_irqs[15] = {
         1, VMM_IRQ_TIMER_SEC_PHYS - VMM_IRQ_PPI_BASE, ppi_flags,
         1, VMM_IRQ_TIMER_PHYS - VMM_IRQ_PPI_BASE, ppi_flags,
@@ -271,7 +275,14 @@ int fdt_build(const vmm_machine_t *vm, const vmm_config_t *config, uint64_t init
         1, VMM_IRQ_TIMER_HYP_PHYS - VMM_IRQ_PPI_BASE, ppi_flags,
         1, VMM_IRQ_TIMER_HYP_VIRT - VMM_IRQ_PPI_BASE, ppi_flags,
     };
-    fdt_prop_cells(&w, "interrupts", timer_irqs, 15);
+    if (vm->native_kernel) {
+        fdt_prop(&w, "compatible", "swipterm,timer", sizeof("swipterm,timer"));
+        fdt_prop_cells(&w, "interrupts", &timer_irqs[6], 3);
+    } else {
+        fdt_prop(&w, "compatible", "arm,armv8-timer", sizeof("arm,armv8-timer"));
+        fdt_prop(&w, "always-on", NULL, 0);
+        fdt_prop_cells(&w, "interrupts", timer_irqs, 15);
+    }
     buf_put_be32(&w.dt_struct, FDT_END_NODE);
 
     fdt_begin_node(&w, "pl011@9000000");

@@ -344,6 +344,7 @@ typedef struct cpu_icache {
     alignas(64) ras_entry_t ras[RAS_SIZE];
     cpu_pool_t *pool;
     void *jit_work;
+    ir_page_t *step_page;
     uint64_t qs_ticks;
 } cpu_icache_t;
 
@@ -675,6 +676,7 @@ void vcpu_set_world(vcpu_t *cpu, uint8_t world);
 void vcpu_sync_el2(vcpu_t *cpu);
 void vcpu_update_irq_gate(vcpu_t *cpu);
 vcpu_stop_reason_t vcpu_run(vcpu_t *cpu);
+void vcpu_step(vcpu_t *cpu);
 void vcpu_raise_exception(vcpu_t *cpu, uint32_t esr, uint64_t far, uint64_t elr);
 void vcpu_raise_exception_el2(vcpu_t *cpu, uint32_t esr, uint64_t far, uint64_t elr);
 void vcpu_eret(vcpu_t *cpu);
@@ -700,6 +702,7 @@ void vcpu_raise_abort(vcpu_t *cpu, uint64_t va, const mmu_translation_t *tr, boo
                       bool fetch);
 
 uint32_t cpu_guest_traps(const vcpu_t *cpu);
+uint64_t cpu_id_register(const vcpu_t *cpu, uint32_t encoding);
 bool cpu_sysreg_trapped(uint32_t traps, uint32_t word);
 bool cpu_sysop_trapped(uint32_t traps, uint32_t word);
 
