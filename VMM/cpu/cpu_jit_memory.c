@@ -242,21 +242,33 @@ static bool jit_prepare_region(char **error_message) {
     if (!ok) {
         jit_set_error(error_message, "no 16 MiB virtual address range within 4 GiB of interpreter base");
     }
-    if (ok && mprotect((void *)rx, size, PROT_READ | PROT_EXEC) != 0) {
-        jit_set_error(error_message, "mprotect(PROT_READ | PROT_EXEC) at %p failed: %s", (void *)rx, strerror(errno));
-        ok = false;
-    }
-    if (ok) {
-        vm_prot_t current, maximum;
-        kern_return_t kr = vm_remap(mach_task_self(), &rw, size, 0, VM_FLAGS_ANYWHERE, mach_task_self(), rx,
-                                    FALSE, &current, &maximum, VM_INHERIT_NONE);
+    if (__builtin_available(iOS 26.0, *)) {
+        // iOS 26 TXM: the original entry is RX and the debugger prepares it before its RW remap exists (as Dolphin and
+        // StikDebug do).
+        if (ok && mprotect((void *)rx, size, PROT_READ | PROT_EXEC) != 0) {
+            jit_set_error(error_message, "mprotect(PROT_READ | PROT_EXEC) at %p failed: %s", (void *)rx, strerror(errno));
+            ok = false;
+        }
+    } else if (ok) {
+        // Before iOS 26 the RW side must be the original entry and the RX side its remap (QEMU split-wx does the same);
+        // executing an RX original through an RW remap is SIGKILLed (seen on iOS 17.3.1 A17).
+        kern_return_t kr = vm_allocate(mach_task_self(), &rw, size, VM_FLAGS_ANYWHERE);
         if (kr != KERN_SUCCESS) {
-            jit_set_error(error_message, "vm_remap failed: %s (0x%x)", mach_error_string(kr), kr);
+            jit_set_error(error_message, "vm_allocate failed: %s (0x%x)", mach_error_string(kr), kr);
             ok = false;
-        } else if (mprotect((void *)rw, size, PROT_READ | PROT_WRITE) != 0) {
-            jit_set_error(error_message, "mprotect(PROT_READ | PROT_WRITE) at %p failed: %s",
-                          (void *)rw, strerror(errno));
-            ok = false;
+        } else {
+            vm_address_t target = rx;
+            vm_prot_t current, maximum;
+            kr = vm_remap(mach_task_self(), &target, size, 0, VM_FLAGS_FIXED | VM_FLAGS_OVERWRITE, mach_task_self(),
+                          rw, FALSE, &current, &maximum, VM_INHERIT_NONE);
+            if (kr != KERN_SUCCESS) {
+                jit_set_error(error_message, "vm_remap failed: %s (0x%x)", mach_error_string(kr), kr);
+                ok = false;
+            } else if (mprotect((void *)rx, size, PROT_READ | PROT_EXEC) != 0) {
+                jit_set_error(error_message, "mprotect(PROT_READ | PROT_EXEC) at %p failed: %s",
+                              (void *)rx, strerror(errno));
+                ok = false;
+            }
         }
     }
 #if JIT_DEBUGGER_HANDSHAKE
@@ -282,10 +294,24 @@ static bool jit_prepare_region(char **error_message) {
         }
     }
 #endif
-    if (ok) {
-        if (__builtin_available(iOS 26.0, *)) {
-            (void)mlock((void *)rw, size);
+    if (__builtin_available(iOS 26.0, *)) {
+        if (ok) {
+            vm_prot_t current, maximum;
+            kern_return_t kr = vm_remap(mach_task_self(), &rw, size, 0, VM_FLAGS_ANYWHERE, mach_task_self(), rx,
+                                        FALSE, &current, &maximum, VM_INHERIT_NONE);
+            if (kr != KERN_SUCCESS) {
+                jit_set_error(error_message, "vm_remap failed: %s (0x%x)", mach_error_string(kr), kr);
+                ok = false;
+            } else if (mprotect((void *)rw, size, PROT_READ | PROT_WRITE) != 0) {
+                jit_set_error(error_message, "mprotect(PROT_READ | PROT_WRITE) at %p failed: %s",
+                              (void *)rw, strerror(errno));
+                ok = false;
+            } else {
+                (void)mlock((void *)rw, size);
+            }
         }
+    }
+    if (ok) {
         ok = jit_probe((uint8_t *)rx, (uint8_t *)rw, error_message);
     }
     if (!ok) {
