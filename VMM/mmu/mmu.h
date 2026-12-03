@@ -13,6 +13,7 @@ enum : uint64_t {
     MMU_SALT_USER_TAG = 0xffff000000000ffcULL,
     MMU_SALT_ALIGN = 1ULL << 16,
     MMU_SALT_FP_TRAP = 1ULL << 17,
+    MMU_SALT_GRANULE_16K = 1ULL << 18,
 };
 
 typedef enum mmu_access : uint8_t {

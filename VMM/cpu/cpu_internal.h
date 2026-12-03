@@ -130,6 +130,7 @@ enum : uint32_t {
     CPU_TRAP_CNTP = 1U << 18,
     CPU_TRAP_CNTV = 1U << 19,
     CPU_TRAP_CNTVCT = 1U << 20,
+    CPU_TRAP_GRANULE_16K = 1U << 21,
 };
 
 enum : uint32_t {
@@ -140,6 +141,11 @@ enum : uint32_t {
     POOL_EVICT_BATCH = 64,
     POOL_NONE = UINT32_MAX,
 };
+
+typedef struct ir_sibling {
+    struct ir_page *pg;
+    uint64_t gen;
+} ir_sibling_t;
 
 typedef struct ir_page {
     _Atomic uint32_t gen;
@@ -153,6 +159,7 @@ typedef struct ir_page {
     uint64_t hash;
     uint32_t pfn_gen;
     uint32_t code_gen;
+    alignas(16) ir_sibling_t sib[4];
     alignas(64) ir_insn_t insns[IR_PAGE_INSNS + 1];
     uint32_t words[IR_PAGE_INSNS];
 } ir_page_t;
@@ -225,11 +232,15 @@ typedef struct cpu_jit_patch {
     uint32_t site;
     uint32_t next;
     uint32_t seg_next;
+    uint32_t in_prev;
+    uint32_t in_next;
     uint16_t index;
     uint16_t seg;
+    uint16_t tseg;
     uint8_t el;
     uint8_t world;
     bool hashed;
+    bool linked;
 } cpu_jit_patch_t;
 
 typedef enum cpu_jit_segment_state : uint8_t {
@@ -244,6 +255,7 @@ typedef struct cpu_jit_segment {
     uint64_t retire;
     uint32_t blocks;
     uint32_t patches;
+    uint32_t incoming;
     uint32_t count;
     uint32_t gen;
     uint32_t holders;

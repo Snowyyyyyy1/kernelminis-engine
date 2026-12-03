@@ -2926,6 +2926,7 @@ static void decode_new(vcpu_t *cpu, uint64_t pa_page, uintptr_t hva_page, uint32
     ir_page_t *pg = cpu_pool_alloc(pool, cpu);
     pg->pa_page = pa_page;
     pg->hva_page = hva_page;
+    memset(pg->sib, 0, sizeof(pg->sib));
     pg->el = cpu->el;
     pg->world = cpu->world;
     pg->traps = traps;
@@ -2977,7 +2978,8 @@ const ir_insn_t *cpu_fast_resolve(vcpu_t *cpu) {
                 continue;
             }
             uint64_t pa_page = tr.pa & ~(uint64_t)VMM_PAGE_MASK;
-            uint32_t traps = cpu->traps & ~(uint32_t)(CPU_TRAP_TWI | CPU_TRAP_TWE);
+            uint32_t traps = (cpu->traps & ~(uint32_t)(CPU_TRAP_TWI | CPU_TRAP_TWE)) |
+                             ((cpu->tlb_asid_salt & MMU_SALT_GRANULE_16K) != 0 ? CPU_TRAP_GRANULE_16K : 0U);
             pg = cpu_pool_find(ic->pool, pa_page, cpu->el, cpu->world, traps, &gen);
             if (pg == NULL) {
                 CPU_STAT(cpu, pages_replaced);

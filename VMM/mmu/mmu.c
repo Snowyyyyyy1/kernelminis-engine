@@ -27,6 +27,21 @@ static uint64_t mmu_user_salt(const vcpu_t *cpu, uint16_t asid) {
     return ((uint64_t)asid << 48) | (hash & (EXEC_CACHE_MASK & ~15U));
 }
 
+static bool mmu_granule_16k(const vcpu_t *cpu) {
+    if ((cpu->has_el2 && cpu->world == VCPU_WORLD_GUEST) || (cpu->sctlr_el1 & 1ULL) == 0) {
+        return false;
+    }
+    uint64_t tcr = cpu->tcr_el1;
+    bool nvhe = cpu->world == VCPU_WORLD_HOST_NVHE;
+    uint32_t tg0 = (uint32_t)((tcr >> 14) & 3ULL);
+    bool ttbr0_ok = (!nvhe && ((tcr >> 7) & 1ULL) != 0) || tg0 == 2U || tg0 == 1U;
+    if (nvhe || ((tcr >> 23) & 1ULL) != 0) {
+        return ttbr0_ok;
+    }
+    uint32_t tg1 = (uint32_t)((tcr >> 30) & 3ULL);
+    return ttbr0_ok && (tg1 == 1U || tg1 == 3U);
+}
+
 void mmu_update_asid_salt(vcpu_t *cpu) {
     uint64_t salt = mmu_user_salt(cpu, mmu_current_asid(cpu));
     if ((cpu->sctlr_el1 & 1ULL) == 0) {
@@ -41,6 +56,9 @@ void mmu_update_asid_salt(vcpu_t *cpu) {
     if (!cpu_fp_enabled(cpu)) {
         salt |= MMU_SALT_FP_TRAP;
         cpu_fp_leave_guest(cpu);
+    }
+    if (mmu_granule_16k(cpu)) {
+        salt |= MMU_SALT_GRANULE_16K;
     }
     cpu->tlb_asid_salt = salt;
     cpu_ras_rekey(cpu);
@@ -136,7 +154,7 @@ static void tlb_flush_page_local(vcpu_t *cpu, uint32_t mask, uint64_t va, uint64
         tlb_flush_slot(cpu, mask, (uint32_t)(va >> VMM_PAGE_SHIFT), page | SOFTTLB_TAG_GLOBAL);
     }
     cpu_icache_t *ic = (cpu_icache_t *)cpu->icache;
-    if (ic->cur_va == va) {
+    if ((ic->cur_va ^ va) < 0x4000ULL) {
         ic->cur_exec_epoch = 0;
     }
 }

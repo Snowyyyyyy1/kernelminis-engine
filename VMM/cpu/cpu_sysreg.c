@@ -156,7 +156,7 @@ uint32_t cpu_guest_traps(const vcpu_t *cpu) {
 }
 
 bool cpu_sysreg_trapped(uint32_t traps, uint32_t word) {
-    if (traps == 0) {
+    if ((traps & ~CPU_TRAP_GRANULE_16K) == 0) {
         return false;
     }
     uint32_t op0 = (word >> 19) & 3U;
@@ -215,7 +215,7 @@ bool cpu_sysreg_trapped(uint32_t traps, uint32_t word) {
 }
 
 bool cpu_sysop_trapped(uint32_t traps, uint32_t word) {
-    if (traps == 0) {
+    if ((traps & ~CPU_TRAP_GRANULE_16K) == 0) {
         return false;
     }
     uint32_t need;

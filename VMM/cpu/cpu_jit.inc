@@ -392,6 +392,9 @@ static void jit_emit(jit_t *j, uint32_t word) {
 }
 
 static void jit_patch(jit_t *j, uint32_t site, uint32_t target) {
+    if (site >= JIT_CODE_WORDS) {
+        return;
+    }
     int32_t offset = (int32_t)target - (int32_t)site;
     uint32_t word = j->w->code[site];
     if ((word & 0x7C000000U) == 0x14000000U) {
@@ -663,6 +666,11 @@ static void jit_reload(jit_t *j, const jit_regs_t *regs) {
 }
 
 static void jit_dispatch(jit_t *j) {
+    jit_emit(j, A_LDRB(X_TMP, X_IR, IR_HEAT));
+    uint32_t cold = j->n;
+    jit_emit(j, A_CBZ(X_TMP, false, false, 0));
+    jit_interp(j, FAST_heat, false);
+    jit_patch(j, cold, j->n);
     jit_emit(j, A_LDRW(X_ADDR, X_IR, IR_OFFSET));
     jit_emit(j, A_ADDX(X_ADDR, X_FAST, X_ADDR, 2, 0));
     jit_emit(j, A_BR(X_ADDR));
@@ -775,6 +783,49 @@ static void jit_loop_back(jit_t *j, const jit_regs_t *regs) {
     jit_interp(j, FAST_poll, false);
 }
 
+static void jit_sib_link(jit_t *j, uint32_t pos, int64_t rel) {
+    uint32_t quarter = pos >> 12, index = (pos & 0xFFFU) >> 2;
+    int64_t delta = ((int64_t)quarter - (int64_t)((j->pg->pa_page >> 12) & 3U)) * 4096;
+    uint32_t miss[7], m = 0;
+    jit_emit(j, A_LDPX(12, 11, X_PAGE, (uint32_t)(PAGE_SIB - PAGE_INSNS + (int32_t)quarter * 16)));
+    miss[m++] = j->n;
+    jit_emit(j, A_CBZ(12, true, false, 0));
+    jit_emit(j, A_LDRW(X_TMP, 12, PAGE_GEN));
+    jit_emit(j, A_EOR(X_TMP, X_TMP, 11));
+    miss[m++] = j->n;
+    jit_emit(j, A_CBZ(X_TMP, true, true, 0));
+    jit_emit(j, A_LDRB(X_TMP, 12, PAGE_REF));
+    miss[m++] = j->n;
+    jit_emit(j, A_CBZ(X_TMP, false, false, 0));
+    jit_emit(j, A_LDRX(X_TMP1, X_CPU, CPU_ICACHE));
+    jit_emit(j, A_LDRX(X_TMP, X_TMP1, IC_CUR_EXEC_EPOCH));
+    jit_emit(j, A_LDRX(X_TMP2, X_CPU, CPU_EXEC_EPOCH));
+    jit_emit(j, A_EOR(X_TMP, X_TMP, X_TMP2));
+    miss[m++] = j->n;
+    jit_emit(j, A_CBZ(X_TMP, true, true, 0));
+    jit_emit(j, A_LDRX(X_TMP, X_CPU, CPU_IRQ));
+    miss[m++] = j->n;
+    jit_emit(j, A_TBZ(X_TMP, (CPU_STOP - CPU_IRQ) * 8, true, 0));
+    miss[m++] = j->n;
+    jit_emit(j, A_TBZ(X_TMP, (CPU_SHOOTDOWN - CPU_IRQ) * 8, true, 0));
+    miss[m++] = j->n;
+    jit_emit(j, A_CBZ(X_TMP, false, true, 0));
+    jit_add_imm(j, X_VA, X_VA, delta);
+    jit_emit(j, A_STRX(12, X_TMP1, IC_CUR_PAGE));
+    jit_emit(j, A_STPX(X_VA, 11, X_TMP1, IC_CUR_VA));
+    jit_emit(j, A_ADDI(X_PAGE, 12, PAGE_INSNS, 0));
+    jit_add_imm(j, X_IR, X_PAGE, (int64_t)index * IR_SIZE);
+    uint32_t done = j->n;
+    jit_emit(j, A_B(0));
+    for (uint32_t i = 0; i < m; ++i) {
+        jit_patch(j, miss[i], j->n);
+    }
+    jit_add_imm(j, X_TARGET, X_VA, rel);
+    jit_interp(j, FAST_cross_probe, true);
+    jit_patch(j, done, j->n);
+    jit_dispatch(j);
+}
+
 static void jit_goto(jit_t *j, int64_t rel, const jit_regs_t *regs) {
     if (rel >= 0 && rel < VMM_PAGE_SIZE) {
         uint32_t index = (uint32_t)rel >> 2;
@@ -800,8 +851,16 @@ static void jit_goto(jit_t *j, int64_t rel, const jit_regs_t *regs) {
         return;
     }
     jit_flush(j, regs);
+    if ((j->pg->traps & CPU_TRAP_GRANULE_16K) != 0) {
+        int64_t quarter_pos = (int64_t)(j->pg->pa_page & 0x3000U) + rel;
+        if (quarter_pos >= 0 && quarter_pos < 0x4000) {
+            jit_sib_link(j, (uint32_t)quarter_pos, rel);
+            return;
+        }
+    }
     jit_add_imm(j, X_TARGET, X_VA, rel);
-    jit_interp(j, FAST_cross_page, false);
+    jit_interp(j, FAST_cross_probe, true);
+    jit_dispatch(j);
 }
 
 static void jit_push_return(jit_t *j) {
@@ -1416,7 +1475,8 @@ static void jit_branch_reg(jit_t *j, uint32_t word, jit_kind_t kind) {
         jit_emit(j, A_STRX(X_TMP2, X_CPU, 30 * 8));
         jit_push_return(j);
     }
-    jit_interp(j, kind == JIT_RET ? FAST_ret_target : FAST_cross_page, false);
+    jit_interp(j, kind == JIT_RET ? FAST_ret_probe : FAST_cross_probe, true);
+    jit_dispatch(j);
 }
 
 static void jit_ldst(jit_t *j, uint32_t word, a64_dec_op_t dec) {
@@ -2441,18 +2501,58 @@ static void jit_unhash_block(cpu_jit_pool_t *jp, uint32_t b) {
     *link = jp->blocks[b].next;
 }
 
+static void jit_in_link(cpu_jit_pool_t *jp, uint32_t p, uint32_t tseg) {
+    cpu_jit_patch_t *patch = &jp->patches[p];
+    patch->linked = true;
+    patch->tseg = (uint16_t)tseg;
+    patch->in_prev = POOL_NONE;
+    patch->in_next = jp->seg[tseg].incoming;
+    if (patch->in_next != POOL_NONE) {
+        jp->patches[patch->in_next].in_prev = p;
+    }
+    jp->seg[tseg].incoming = p;
+}
+
+static void jit_in_unlink(cpu_jit_pool_t *jp, uint32_t p) {
+    cpu_jit_patch_t *patch = &jp->patches[p];
+    if (patch->in_prev != POOL_NONE) {
+        jp->patches[patch->in_prev].in_next = patch->in_next;
+    } else {
+        jp->seg[patch->tseg].incoming = patch->in_next;
+    }
+    if (patch->in_next != POOL_NONE) {
+        jp->patches[patch->in_next].in_prev = patch->in_prev;
+    }
+    patch->linked = false;
+}
+
+static uint32_t jit_find_live(const cpu_jit_pool_t *jp, const ir_page_t *pg, uint32_t index) {
+    for (uint32_t b = jp->heads[cpu_pa_bucket(pg->pa_page, jp->buckets)]; b != POOL_NONE; b = jp->blocks[b].next) {
+        const cpu_jit_block_t *block = &jp->blocks[b];
+        if (block->state == JIT_BLOCK_LIVE && block->pa_page == pg->pa_page && block->index == index &&
+            block->el == pg->el && block->world == pg->world && block->traps == pg->traps &&
+            block->pfn_gen == pg->pfn_gen && block->code_gen == pg->code_gen) {
+            return b;
+        }
+    }
+    return POOL_NONE;
+}
+
 static void jit_backfill(cpu_jit_pool_t *jp, const cpu_jit_block_t *block) {
     uint32_t *link = &jp->patch_heads[jit_patch_bucket(jp, block->pa_page, block->index)];
     while (*link != POOL_NONE) {
         uint32_t p = *link;
         cpu_jit_patch_t *patch = &jp->patches[p];
-        if (patch->seg == block->seg && patch->index == block->index && patch->pa_page == block->pa_page &&
+        if (patch->index == block->index && patch->pa_page == block->pa_page &&
             patch->el == block->el && patch->world == block->world && patch->traps == block->traps &&
             patch->pfn_gen == block->pfn_gen && patch->code_gen == block->code_gen) {
             uint32_t target = block->offset - jp->arena.base_offset;
             cpu_jit_arena_patch(&jp->arena, patch->site, A_B((int32_t)(target - patch->site) >> 2));
             *link = patch->next;
             patch->hashed = false;
+            if (patch->seg != block->seg) {
+                jit_in_link(jp, p, block->seg);
+            }
         } else {
             link = &patch->next;
         }
@@ -2541,6 +2641,19 @@ static void jit_retire_segment_locked(cpu_pool_t *pool, uint32_t seg) {
             jit_unhash_patch(jp, p);
         }
     }
+    for (uint32_t p = jp->seg[seg].incoming, next; p != POOL_NONE; p = next) {
+        cpu_jit_patch_t *patch = &jp->patches[p];
+        next = patch->in_next;
+        cpu_jit_arena_patch(&jp->arena, patch->site, A_NOP);
+        patch->linked = false;
+        if (jp->seg[patch->seg].state != JIT_SEG_RETIRED) {
+            uint32_t *head = &jp->patch_heads[jit_patch_bucket(jp, patch->pa_page, patch->index)];
+            patch->next = *head;
+            *head = p;
+            patch->hashed = true;
+        }
+    }
+    jp->seg[seg].incoming = POOL_NONE;
     jp->seg[seg].gen = ++jp->gen;
     jp->seg[seg].state = JIT_SEG_RETIRED;
     jp->seg[seg].retire = cpu_qs_retire_epoch(pool);
@@ -2558,11 +2671,15 @@ static void jit_free_segment_locked(cpu_pool_t *pool, uint32_t seg, uint64_t qui
     }
     for (uint32_t p = jp->seg[seg].patches, next; p != POOL_NONE; p = next) {
         next = jp->patches[p].seg_next;
+        if (jp->patches[p].linked) {
+            jit_in_unlink(jp, p);
+        }
         jp->patches[p].next = jp->patch_free;
         jp->patch_free = p;
     }
     jp->seg[seg].blocks = POOL_NONE;
     jp->seg[seg].patches = POOL_NONE;
+    jp->seg[seg].incoming = POOL_NONE;
     jp->seg[seg].count = 0;
     jp->seg[seg].state = JIT_SEG_FREE;
 }
@@ -2682,27 +2799,45 @@ static bool jit_record_locked(cpu_pool_t *pool, jit_t *j, uint32_t entry, uint32
         jp->blocks[jp->pend_tail].pend_next = b;
     }
     jp->pend_tail = b;
-    for (uint32_t s = 0; s < j->sites && jp->patch_free != POOL_NONE; ++s) {
+    for (uint32_t s = 0; s < j->sites; ++s) {
+        uint32_t site = entry + w->sites[s].site * 4U;
+        uint32_t b = jit_find_live(jp, pg, w->sites[s].stub);
+        if (b != POOL_NONE && jp->blocks[b].seg == w->chunk_seg) {
+            uint32_t target = jp->blocks[b].offset - jp->arena.base_offset;
+            w->code[w->sites[s].site] = A_B((int32_t)(target - site) >> 2);
+            continue;
+        }
+        if (jp->patch_free == POOL_NONE) {
+            break;
+        }
         uint32_t p = jp->patch_free;
         cpu_jit_patch_t *patch = &jp->patches[p];
         jp->patch_free = patch->next;
-        uint32_t *head = &jp->patch_heads[jit_patch_bucket(jp, pg->pa_page, w->sites[s].stub)];
         *patch = (cpu_jit_patch_t){
             .pa_page = pg->pa_page,
             .traps = pg->traps,
             .pfn_gen = pg->pfn_gen,
             .code_gen = pg->code_gen,
-            .site = entry + w->sites[s].site * 4U,
-            .next = *head,
+            .site = site,
             .seg_next = jp->seg[w->chunk_seg].patches,
+            .in_prev = POOL_NONE,
+            .in_next = POOL_NONE,
             .index = (uint16_t)w->sites[s].stub,
             .seg = (uint16_t)w->chunk_seg,
             .el = pg->el,
             .world = pg->world,
-            .hashed = true,
         };
-        *head = p;
         jp->seg[w->chunk_seg].patches = p;
+        if (b != POOL_NONE) {
+            uint32_t target = jp->blocks[b].offset - jp->arena.base_offset;
+            w->code[w->sites[s].site] = A_B((int32_t)(target - site) >> 2);
+            jit_in_link(jp, p, jp->blocks[b].seg);
+        } else {
+            uint32_t *head = &jp->patch_heads[jit_patch_bucket(jp, pg->pa_page, w->sites[s].stub)];
+            patch->next = *head;
+            *head = p;
+            patch->hashed = true;
+        }
     }
     return true;
 }
@@ -2798,7 +2933,12 @@ static void jit_pool_activate(cpu_pool_t *pool) {
     jp->seq = 0;
     jp->seg = malloc(jp->segments * sizeof(*jp->seg));
     for (uint32_t i = 0; i < jp->segments; ++i) {
-        jp->seg[i] = (cpu_jit_segment_t){.blocks = POOL_NONE, .patches = POOL_NONE, .gen = ++jp->gen};
+        jp->seg[i] = (cpu_jit_segment_t){
+            .blocks = POOL_NONE,
+            .patches = POOL_NONE,
+            .incoming = POOL_NONE,
+            .gen = ++jp->gen,
+        };
     }
     jp->blocks = malloc(jp->block_count * sizeof(*jp->blocks));
     for (uint32_t i = 0; i < jp->block_count; ++i) {

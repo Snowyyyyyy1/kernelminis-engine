@@ -65,6 +65,7 @@
 #define SALT_MMU_OFF 2
 #define SALT_ALIGN 16
 #define SALT_FP_TRAP 17
+#define SALT_GRANULE_16K 18
 #define VMM_DCZID_BS 4
 #define CPU_PT_WIDE_RM 0x80000000
 #define CPU_FPCR_MASK 0x07C80000
@@ -72,7 +73,9 @@
 
 #define PAGE_GEN 0
 #define PAGE_REF 4
-#define PAGE_INSNS 64
+#define PAGE_PA 16
+#define PAGE_SIB 48
+#define PAGE_INSNS 128
 #define POOL_SLOT_MASK 0xffffffffffff0000
 
 #define IC_CUR_PAGE 0

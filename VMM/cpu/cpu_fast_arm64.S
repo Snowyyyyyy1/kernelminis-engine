@@ -207,12 +207,40 @@ Lpoll:
     LAND
 
 Lcross_page:
+    mov x30, #0
+Lcross_probe:
     tbnz x13, #0, Lcross_slow
     tbnz x13, #1, Lcross_slow
     eor x9, x13, x26
     lsr x9, x9, #12
     cbz x9, Lsame_page
+    lsr x9, x9, #2
+    cbnz x9, Lcross_full
+    ubfx x10, x13, #12, #2
+    add x10, x25, x10, lsl #4
+    ldp x12, x11, [x10, #(PAGE_SIB - PAGE_INSNS)]
+    cbz x12, Lcross_full
+    ldr w9, [x12, #PAGE_GEN]
+    eor x9, x9, x11
+    cbnz x9, Lcross_full
+    ldrb w9, [x12, #PAGE_REF]
+    cbz w9, Lcross_full
+    ldr x14, [x19, #CPU_ICACHE]
+    ldr x9, [x14, #IC_CUR_EXEC_EPOCH]
+    ldr x10, [x19, #CPU_EXEC_EPOCH]
+    eor x9, x9, x10
+    cbnz x9, Lcross_full
+    ASYNC 9, 10, 16
+    and x26, x13, #0xfffffffffffff000
+    str x12, [x14, #IC_CUR_PAGE]
+    stp x26, x11, [x14, #IC_CUR_VA]
+    add x25, x12, #PAGE_INSNS
+    and x9, x13, #0xffc
+    add x20, x25, x9, lsl #3
+    cbz x30, Lland
+    ret
 
+Lcross_full:
     lsr x9, x13, #12
     and x10, x13, #0x0000fffffffff000
     lsr x11, x13, #48
@@ -245,11 +273,30 @@ Lcross_page:
     cbnz w9, Lcross_slow
     ASYNC 9, 10, 16
 
-    ldr x9, [x19, #CPU_ICACHE]
-    ldr x10, [x19, #CPU_EXEC_EPOCH]
+    ldr x14, [x19, #CPU_ICACHE]
+    ldr x15, [x19, #CPU_EXEC_EPOCH]
+    mov w11, w11
+    tbz x23, #SALT_GRANULE_16K, 4f
+    eor x9, x13, x26
+    lsr x9, x9, #14
+    cbnz x9, 4f
+    ldr x9, [x14, #IC_CUR_EXEC_EPOCH]
+    eor x9, x9, x15
+    cbnz x9, 4f
+    ldur x9, [x25, #(PAGE_PA - PAGE_INSNS)]
+    ldr x10, [x12, #PAGE_PA]
+    sub x10, x10, x9
+    and x9, x13, #0xfffffffffffff000
+    sub x9, x9, x26
+    eor x9, x9, x10
+    cbnz x9, 4f
+    ubfx x9, x13, #12, #2
+    add x9, x25, x9, lsl #4
+    stp x12, x11, [x9, #(PAGE_SIB - PAGE_INSNS)]
+4:
     and x26, x13, #0xfffffffffffff000
-    stp x12, x10, [x9, #IC_CUR_PAGE]
-    stp x26, x11, [x9, #IC_CUR_VA]
+    stp x12, x15, [x14, #IC_CUR_PAGE]
+    stp x26, x11, [x14, #IC_CUR_VA]
     ldrb w9, [x12, #PAGE_REF]
     cbnz w9, 1f
     mov w9, #1
@@ -258,14 +305,16 @@ Lcross_page:
     add x25, x12, #PAGE_INSNS
     and x9, x13, #0xffc
     add x20, x25, x9, lsl #3
-    LAND
+    cbz x30, Lland
+    ret
 
 Lsame_page:
     PAGE_CURRENT Lcross_slow
     ASYNC 9, 10, 11
     and x9, x13, #0xffc
     add x20, x25, x9, lsl #3
-    LAND
+    cbz x30, Lland
+    ret
 
 Lcross_slow:
     str x13, [x19, #CPU_PC]
@@ -969,33 +1018,37 @@ Lbr:
 Lret:
     READ_X x13, IR_RN
 Lret_target:
+    mov x30, #0
+Lret_probe:
     ldr x14, [x19, #CPU_ICACHE]
     sub w15, w28, #1
     and w15, w15, #15
     add x16, x14, x15, lsl #5
     ldp x9, x10, [x16, #IC_RAS]
     eor x9, x9, x13
-    cbnz x9, Lcross_page
-    cbz x10, Lcross_page
+    cbnz x9, Lcross_probe
+    cbz x10, Lcross_probe
     ldp x9, x11, [x16, #(IC_RAS + 16)]
     ldr x12, [x19, #CPU_RAS_EPOCH]
     eor x9, x9, x12
-    cbnz x9, Lcross_page
+    cbnz x9, Lcross_probe
     and x12, x10, #POOL_SLOT_MASK
     ldr w9, [x12, #PAGE_GEN]
     eor w9, w9, w11
-    cbnz w9, Lcross_page
+    cbnz w9, Lcross_probe
     ASYNC 9, 16, 17
 
     mov w28, w15
     ldr x9, [x19, #CPU_EXEC_EPOCH]
+    mov w11, w11
     stp x12, x9, [x14, #IC_CUR_PAGE]
     sub x26, x13, #4
     and x26, x26, #0xfffffffffffff000
     stp x26, x11, [x14, #IC_CUR_VA]
     add x25, x12, #PAGE_INSNS
     mov x20, x10
-    LAND
+    cbz x30, Lland
+    ret
 
 .macro ZERO_BRANCH name, width, cond
 L\name:

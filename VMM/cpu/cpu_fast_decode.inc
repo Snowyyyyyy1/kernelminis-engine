@@ -49,7 +49,10 @@ CHECK_OFFSET(vcpu_t, tlb, CPU_TLB);
 CHECK_OFFSET(vmm_machine_t, wfe_waiters, VM_WFE_WAITERS);
 CHECK_OFFSET(ir_page_t, gen, PAGE_GEN);
 CHECK_OFFSET(ir_page_t, ref, PAGE_REF);
+CHECK_OFFSET(ir_page_t, pa_page, PAGE_PA);
+CHECK_OFFSET(ir_page_t, sib, PAGE_SIB);
 CHECK_OFFSET(ir_page_t, insns, PAGE_INSNS);
+static_assert(sizeof(ir_sibling_t) == 16);
 static_assert(POOL_SLOT_MASK == ~(uint64_t)(POOL_SLOT_BYTES - 1U));
 CHECK_OFFSET(cpu_icache_t, cur_page, IC_CUR_PAGE);
 CHECK_OFFSET(cpu_icache_t, cur_exec_epoch, IC_CUR_EXEC_EPOCH);
@@ -76,7 +79,8 @@ static_assert(SOFTTLB_EL0_R == 0 && SOFTTLB_EL0_W == 1 && SOFTTLB_EL1_R == 2 && 
               SOFTTLB_BANK_COUNT == 4);
 static_assert(VMM_PAGE_SHIFT == 12 && MMU_SALT_USER_TAG == 0xffff000000000ffcULL);
 static_assert(MMU_SALT_MMU_OFF == 1ULL << SALT_MMU_OFF && MMU_SALT_ALIGN == 1ULL << SALT_ALIGN &&
-              MMU_SALT_FP_TRAP == 1ULL << SALT_FP_TRAP && MMU_SALT_ALIGN > EXEC_CACHE_MASK);
+              MMU_SALT_FP_TRAP == 1ULL << SALT_FP_TRAP && MMU_SALT_GRANULE_16K == 1ULL << SALT_GRANULE_16K &&
+              MMU_SALT_ALIGN > EXEC_CACHE_MASK);
 static_assert(RAS_SIZE == 16);
 static_assert(IR_IMM_HI == IR_IMM + 4 && CPU_V % 16 == 0 && V_SLOT + 32 <= 256);
 #undef CHECK_OFFSET
