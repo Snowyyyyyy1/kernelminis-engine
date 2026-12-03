@@ -185,6 +185,9 @@ void swipterm_network_push_listeners(swipterm_network *network, const swiptermd_
         listener->action = entries[i].action;
         listener->port = entries[i].port;
         memcpy(listener->address, entries[i].addr, sizeof(listener->address));
+        listener->pid = entries[i].pid;
+        memcpy(listener->name, entries[i].comm, sizeof(listener->name));
+        listener->session = entries[i].session != 0;
     }
     pthread_mutex_unlock(&network->state_lock);
     swipterm_network_signal(network, SWIPTERM_NETWORK_WAKE_EVENT);

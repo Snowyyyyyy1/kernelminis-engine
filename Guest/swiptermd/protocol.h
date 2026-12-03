@@ -149,6 +149,9 @@ typedef struct swiptermd_mirror_entry {
     uint8_t action;
     uint16_t port;
     uint8_t addr[16];
+    uint32_t pid;
+    char comm[16];
+    uint8_t session;
 } swiptermd_mirror_entry_t;
 
 static inline void swiptermd_put_be16(uint8_t *dst, uint16_t v) {

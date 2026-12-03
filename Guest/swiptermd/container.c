@@ -27,6 +27,7 @@ static const unsigned long api_mount_flags = MS_NOSUID | MS_NODEV | MS_NOEXEC;
 
 static int g_device_map = -1;
 static int g_sessions_dir = -1;
+static char g_sessions_group[PATH_MAX];
 static int g_bind_events = -1;
 
 typedef struct device_key {
@@ -541,6 +542,7 @@ void sessions_register(pid_t sender) {
     if (g_sessions_dir >= 0)
         close(g_sessions_dir);
     g_sessions_dir = dir;
+    snprintf(g_sessions_group, sizeof(g_sessions_group), "%s", leaf + sizeof(CGROUP_ROOT) - 1);
     ready_announce(SWIPTERMD_READY_LOGIN);
 }
 
@@ -549,4 +551,28 @@ void sessions_shutdown(void) {
         close(g_sessions_dir);
         g_sessions_dir = -1;
     }
+    g_sessions_group[0] = '\0';
+}
+
+static bool cgroup_within(const char *group, const char *parent) {
+    size_t len = strlen(parent);
+    return len > 0 && strncmp(group, parent, len) == 0 && (group[len] == '\0' || group[len] == '/');
+}
+
+bool sessions_contains(pid_t pid) {
+    char path[64];
+    snprintf(path, sizeof(path), "/proc/%d/cgroup", (int)pid);
+    char group[PATH_MAX];
+    if (!cgroup_membership(path, group, sizeof(group)))
+        return false;
+    if (cgroup_within(group, g_sessions_group) ||
+        cgroup_within(group, CGROUP_PLAIN_SESSIONS + sizeof(CGROUP_ROOT) - 1))
+        return true;
+    static const char scope[] = ".scope";
+    for (const char *unit = strstr(group, "/session-"); unit; unit = strstr(unit + 1, "/session-")) {
+        size_t len = strcspn(unit + 1, "/");
+        if (len >= sizeof(scope) && strncmp(unit + 1 + len - (sizeof(scope) - 1), scope, sizeof(scope) - 1) == 0)
+            return true;
+    }
+    return false;
 }

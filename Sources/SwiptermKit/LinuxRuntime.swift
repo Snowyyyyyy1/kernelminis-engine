@@ -19,6 +19,7 @@ public final class LinuxRuntime: @unchecked Sendable {
         let initMode: InitMode
         let kernel: Kernel
         let hostname: String
+        let forwarding: [LinuxPort: Bool]
         let consoleOutput: (@Sendable (Data) -> Void)?
         let haltHandler: (@Sendable (HaltReason) -> Void)?
         let clipboard: (any LinuxClipboard)?
@@ -28,6 +29,7 @@ public final class LinuxRuntime: @unchecked Sendable {
             initMode: InitMode = .system,
             kernel: Kernel = .installed,
             hostname: String,
+            forwarding: [LinuxPort: Bool] = [:],
             consoleOutput: (@Sendable (Data) -> Void)? = nil,
             haltHandler: (@Sendable (HaltReason) -> Void)? = nil,
             clipboard: (any LinuxClipboard)? = nil
@@ -36,6 +38,7 @@ public final class LinuxRuntime: @unchecked Sendable {
             self.initMode = initMode
             self.kernel = kernel
             self.hostname = hostname
+            self.forwarding = forwarding
             self.consoleOutput = consoleOutput
             self.haltHandler = haltHandler
             self.clipboard = clipboard
@@ -104,7 +107,7 @@ public final class LinuxRuntime: @unchecked Sendable {
     }
 
     let handle: OpaquePointer
-    private let network: LibswiptermNetwork
+    let network: LibswiptermNetwork
     private let callbacks: RuntimeCallbacks
     private let stateCondition = NSCondition()
     private var registeredCommands: [Unmanaged<CommandBox>] = []
@@ -201,6 +204,9 @@ public final class LinuxRuntime: @unchecked Sendable {
         var networkError: NSError?
         guard let network = LibswiptermCreateNetwork(&networkError) else {
             throw networkError!
+        }
+        for (port, enabled) in configuration.forwarding {
+            network.setForwarding(port.transportProtocol == .udp, port: Int32(port.number), enabled: enabled)
         }
         let networkHandle = UnsafeSendable(value: network)
         let handle: UnsafeSendable<OpaquePointer>

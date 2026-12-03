@@ -30,6 +30,12 @@ type guestListener struct {
 	address netip.AddrPort
 }
 
+type guestOwner struct {
+	pid     uint32
+	name    string
+	session bool
+}
+
 type mirrorBinding struct {
 	bind   netip.Addr
 	target netip.AddrPort
@@ -64,20 +70,26 @@ type portMirror struct {
 	closed     bool
 	generation uint64
 	canary     *net.UDPConn
-	guest      map[guestListener]struct{}
+	guest      map[guestListener]guestOwner
 	hosts      map[mirrorKey]mirrorHost
 	bindings   map[mirrorKey]mirrorBinding
+	failures   map[mirrorKey]error
+	forwarding map[mirrorKey]bool
 	outbound   map[netip.AddrPort]udpOutbound
+	changed    chan struct{}
 	workers    sync.WaitGroup
 }
 
 func newPortMirror(stack *Stack) *portMirror {
 	m := &portMirror{
-		stack:    stack,
-		guest:    make(map[guestListener]struct{}),
-		hosts:    make(map[mirrorKey]mirrorHost),
-		bindings: make(map[mirrorKey]mirrorBinding),
-		outbound: make(map[netip.AddrPort]udpOutbound),
+		stack:      stack,
+		guest:      make(map[guestListener]guestOwner),
+		hosts:      make(map[mirrorKey]mirrorHost),
+		bindings:   make(map[mirrorKey]mirrorBinding),
+		failures:   make(map[mirrorKey]error),
+		forwarding: make(map[mirrorKey]bool),
+		outbound:   make(map[netip.AddrPort]udpOutbound),
+		changed:    make(chan struct{}, 1),
 	}
 	m.watchLocked()
 	return m
@@ -99,7 +111,7 @@ func (m *portMirror) update(listeners []vmm.Listener, reset bool) {
 	for _, listener := range listeners {
 		key := guestListener{udp: listener.UDP, address: listener.Address}
 		if listener.Added {
-			m.guest[key] = struct{}{}
+			m.guest[key] = guestOwner{pid: listener.PID, name: listener.Name, session: listener.Session}
 		} else {
 			delete(m.guest, key)
 		}
@@ -108,58 +120,85 @@ func (m *portMirror) update(listeners []vmm.Listener, reset bool) {
 	for port := range ports {
 		m.reconcileLocked(port.udp, port.port)
 	}
+	m.notifyLocked()
+}
+
+func (m *portMirror) setForwarding(udp bool, port uint16, enabled bool) {
+	m.access.Lock()
+	defer m.access.Unlock()
+	m.forwarding[mirrorKey{udp: udp, port: port}] = enabled
+	if m.closed {
+		return
+	}
+	m.reconcileLocked(udp, port)
+	m.notifyLocked()
+}
+
+func (m *portMirror) forwardedLocked(udp bool, port uint16) bool {
+	if enabled, loaded := m.forwarding[mirrorKey{udp: udp, port: port}]; loaded {
+		return enabled
+	}
+	for listener, owner := range m.guest {
+		if owner.session && listener.udp == udp && listener.address.Port() == port {
+			return true
+		}
+	}
+	return false
+}
+
+func (m *portMirror) notifyLocked() {
+	select {
+	case m.changed <- struct{}{}:
+	default:
+	}
 }
 
 func (m *portMirror) reconcileLocked(udp bool, port uint16) {
-	var (
-		inet4Network  bool
-		inet6Any      bool
-		inet6Network  bool
-		inet6Loopback bool
-		inet4Loopback netip.Addr
-	)
+	var inet4Any, inet4Loopback, inet6Any, inet6Loopback bool
 	for listener := range m.guest {
 		if listener.udp != udp || listener.address.Port() != port {
 			continue
 		}
-		addr := listener.address.Addr()
-		switch {
-		case addr == netip.IPv4Unspecified() || addr == inet4Guest:
-			inet4Network = true
-		case addr == netip.IPv6Unspecified():
+		switch listener.address.Addr() {
+		case netip.IPv4Unspecified():
+			inet4Any = true
+		case netip.AddrFrom4([4]byte{127, 0, 0, 1}):
+			inet4Loopback = true
+		case netip.IPv6Unspecified():
 			inet6Any = true
-		case addr == inet6Guest:
-			inet6Network = true
-		case addr == netip.IPv6Loopback():
+		case netip.IPv6Loopback():
 			inet6Loopback = true
-		case addr.Is4() && addr.IsLoopback() && (!inet4Loopback.IsValid() || addr.Less(inet4Loopback)):
-			inet4Loopback = addr
 		}
 	}
 	var inet4, inet6 mirrorBinding
 	switch {
-	case inet4Network:
+	case inet4Any:
 		inet4 = mirrorBinding{bind: netip.IPv4Unspecified(), target: netip.AddrPortFrom(inet4Guest, port)}
 	case inet6Any && udp:
 		inet4 = mirrorBinding{bind: netip.IPv4Unspecified(), target: netip.AddrPortFrom(inet4Guest, port)}
 	case inet6Any:
 		inet4 = mirrorBinding{bind: netip.IPv4Unspecified(), target: netip.AddrPortFrom(inet6Guest, port)}
-	case inet4Loopback.IsValid():
-		inet4 = mirrorBinding{bind: netip.AddrFrom4([4]byte{127, 0, 0, 1}), target: netip.AddrPortFrom(inet4Loopback, port), bridge: true}
+	case inet4Loopback:
+		inet4 = mirrorBinding{bind: netip.AddrFrom4([4]byte{127, 0, 0, 1}), target: netip.AddrPortFrom(netip.AddrFrom4([4]byte{127, 0, 0, 1}), port), bridge: true}
 	}
 	switch {
-	case inet6Any || inet6Network:
+	case inet6Any:
 		inet6 = mirrorBinding{bind: netip.IPv6Unspecified(), target: netip.AddrPortFrom(inet6Guest, port)}
 	case inet6Loopback:
 		inet6 = mirrorBinding{bind: netip.IPv6Loopback(), target: netip.AddrPortFrom(netip.IPv6Loopback(), port), bridge: true}
+	}
+	if !m.forwardedLocked(udp, port) {
+		inet4, inet6 = mirrorBinding{}, mirrorBinding{}
 	}
 	m.applyLocked(mirrorKey{udp: udp, inet6: false, port: port}, inet4)
 	m.applyLocked(mirrorKey{udp: udp, inet6: true, port: port}, inet6)
 }
 
 func (m *portMirror) applyLocked(key mirrorKey, binding mirrorBinding) {
+	defer m.notifyLocked()
 	if !binding.bind.IsValid() {
 		delete(m.bindings, key)
+		delete(m.failures, key)
 	} else {
 		m.bindings[key] = binding
 	}
@@ -192,6 +231,9 @@ func (m *portMirror) applyLocked(key mirrorKey, binding mirrorBinding) {
 	}
 	if err == nil {
 		m.hosts[key] = host
+		delete(m.failures, key)
+	} else {
+		m.failures[key] = err
 	}
 }
 

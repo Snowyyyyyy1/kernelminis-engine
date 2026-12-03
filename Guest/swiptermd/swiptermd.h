@@ -128,6 +128,7 @@ bool cgroup_membership(const char *proc_cgroup, char *group, size_t cap);
 int sessions_procs_fd(void);
 void sessions_register(pid_t sender);
 void sessions_shutdown(void);
+bool sessions_contains(pid_t pid);
 int device_permit(unsigned major_number, unsigned minor_number);
 void device_revoke(unsigned major_number, unsigned minor_number);
 

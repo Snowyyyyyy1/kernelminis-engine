@@ -13,6 +13,7 @@ package vmm
 import "C"
 
 import (
+	"bytes"
 	"net/netip"
 	"os"
 	"syscall"
@@ -47,6 +48,9 @@ type Listener struct {
 	UDP     bool
 	Address netip.AddrPort
 	Added   bool
+	PID     uint32
+	Name    string
+	Session bool
 }
 
 type Network struct {
@@ -134,10 +138,17 @@ func (n *Network) TakeListeners(listeners []Listener) ([]Listener, bool) {
 		} else {
 			address = netip.AddrFrom4(*(*[4]byte)(unsafe.Pointer(&entry.address)))
 		}
+		name := unsafe.Slice((*byte)(unsafe.Pointer(&entry.name[0])), len(entry.name))
+		if index := bytes.IndexByte(name, 0); index >= 0 {
+			name = name[:index]
+		}
 		listeners = append(listeners, Listener{
 			UDP:     entry.protocol == C.SWIPTERM_NETWORK_LISTENER_UDP,
 			Address: netip.AddrPortFrom(address, port),
 			Added:   entry.action == C.SWIPTERM_NETWORK_LISTENER_ADDED,
+			PID:     uint32(entry.pid),
+			Name:    string(name),
+			Session: bool(entry.session),
 		})
 	}
 	return listeners, bool(reset)

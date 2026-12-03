@@ -45,6 +45,9 @@ typedef struct {
     uint8_t action;
     uint16_t port;
     uint8_t address[16];
+    uint32_t pid;
+    char name[16];
+    bool session;
 } swipterm_network_listener;
 
 typedef struct virtio_dev virtio_dev_t;

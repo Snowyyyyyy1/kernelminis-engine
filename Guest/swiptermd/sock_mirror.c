@@ -1,6 +1,7 @@
 #include "swiptermd.h"
 
 #include <arpa/inet.h>
+#include <dirent.h>
 #include <errno.h>
 #include <inttypes.h>
 #include <linux/bpf.h>
@@ -64,6 +65,7 @@ typedef struct listener_key {
     uint8_t protocol;
     uint16_t port;
     uint8_t addr[16];
+    uint32_t inode;
 } listener_key_t;
 
 typedef struct listener_set {
@@ -167,17 +169,10 @@ static int listener_cmp(const void *a, const void *b) {
 }
 
 static bool is_mirrorable_addr(uint8_t family, const uint8_t addr[16]) {
-    if (family == SWIPTERMD_MIRROR_AF_INET) {
-        if (addr[0] == 0 && addr[1] == 0 && addr[2] == 0 && addr[3] == 0)
-            return true;
-        if (addr[0] == 127)
-            return true;
-        return addr[0] == 100 && addr[1] == 115 && addr[2] == 92 && addr[3] == 2;
-    }
-    if (family == SWIPTERMD_MIRROR_AF_INET6) {
-        static const uint8_t guest6[16] = {0xfd, 0x53, 0x77, 0x69, 0x70, 0x74, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2};
-        return memcmp(addr, any_addr, 16) == 0 || memcmp(addr, loopback6, 16) == 0 || memcmp(addr, guest6, 16) == 0;
-    }
+    if (family == SWIPTERMD_MIRROR_AF_INET)
+        return memcmp(addr, any_addr, 4) == 0 || memcmp(addr, loopback4, 4) == 0;
+    if (family == SWIPTERMD_MIRROR_AF_INET6)
+        return memcmp(addr, any_addr, 16) == 0 || memcmp(addr, loopback6, 16) == 0;
     return false;
 }
 
@@ -239,6 +234,7 @@ static int scan_sockets(int af, uint8_t protocol, listener_set_t *out) {
             key.family = wire_family;
             key.protocol = protocol;
             key.port = port;
+            key.inode = dm->idiag_inode;
             if (af == AF_INET)
                 memcpy(key.addr, dm->id.idiag_src, 4);
             else
@@ -258,6 +254,71 @@ static int scan_sockets(int af, uint8_t protocol, listener_set_t *out) {
             out->items[out->count++] = key;
         }
     }
+}
+
+static void read_owner(uint32_t pid, swiptermd_mirror_entry_t *entry) {
+    entry->pid = pid;
+    entry->session = sessions_contains((pid_t)pid);
+    char path[48];
+    snprintf(path, sizeof(path), "/proc/%" PRIu32 "/comm", pid);
+    FILE *fp = fopen(path, "re");
+    if (fp) {
+        char comm[sizeof(entry->comm) + 1] = {0};
+        if (fgets(comm, sizeof(comm), fp))
+            memcpy(entry->comm, comm, strcspn(comm, "\n"));
+        fclose(fp);
+    }
+    snprintf(path, sizeof(path), "/proc/%" PRIu32 "/status", pid);
+    fp = fopen(path, "re");
+    if (!fp)
+        return;
+    char line[256];
+    while (fgets(line, sizeof(line), fp)) {
+        if (strncmp(line, "NSpid:", 6) != 0)
+            continue;
+        char *last = strrchr(line, '\t');
+        if (last)
+            entry->pid = (uint32_t)strtoul(last + 1, NULL, 10);
+        break;
+    }
+    fclose(fp);
+}
+
+static void resolve_owners(swiptermd_mirror_entry_t *entries, const uint32_t *inodes, size_t count, size_t pending) {
+    DIR *proc = opendir("/proc");
+    if (!proc)
+        return;
+    struct dirent *process;
+    while (pending > 0 && (process = readdir(proc))) {
+        char *end;
+        uint32_t pid = (uint32_t)strtoul(process->d_name, &end, 10);
+        if (*end != '\0' || pid == 0)
+            continue;
+        char path[64];
+        snprintf(path, sizeof(path), "/proc/%" PRIu32 "/fd", pid);
+        DIR *fds = opendir(path);
+        if (!fds)
+            continue;
+        struct dirent *fd;
+        while (pending > 0 && (fd = readdir(fds))) {
+            char link[32];
+            ssize_t len = readlinkat(dirfd(fds), fd->d_name, link, sizeof(link) - 1);
+            if (len <= 0)
+                continue;
+            link[len] = '\0';
+            uint32_t inode;
+            if (sscanf(link, "socket:[%" SCNu32 "]", &inode) != 1)
+                continue;
+            for (size_t i = 0; i < count; i++) {
+                if (inodes[i] == inode && entries[i].pid == 0) {
+                    read_owner(pid, &entries[i]);
+                    pending--;
+                }
+            }
+        }
+        closedir(fds);
+    }
+    closedir(proc);
 }
 
 static void destroy_filter_update(void) {
@@ -321,16 +382,17 @@ void sock_mirror_scan_now(void) {
         cur.count = unique;
     }
 
-    size_t wire_cap = 4 + (cur.count + g_listeners.count) * SWIPTERMD_MIRROR_ENTRY_WIRE_SIZE;
-    uint8_t *wire = malloc(wire_cap);
-    if (!wire) {
+    size_t capacity = cur.count + g_listeners.count;
+    swiptermd_mirror_entry_t *entries = calloc(capacity ? capacity : 1, sizeof(*entries));
+    uint32_t *inodes = calloc(capacity ? capacity : 1, sizeof(*inodes));
+    if (!entries || !inodes) {
+        free(entries);
+        free(inodes);
         free(cur.items);
         return;
     }
-    swiptermd_buf_w_t w = {.data = wire, .cap = wire_cap};
-    swiptermd_w_u32(&w, 0);
-    uint32_t diff_count = 0;
-    bool added = false;
+    size_t diff_count = 0;
+    size_t added = 0;
     for (size_t i = 0, j = 0; i < cur.count || j < g_listeners.count;) {
         int order = i == cur.count            ? 1
                     : j == g_listeners.count ? -1
@@ -341,19 +403,23 @@ void sock_mirror_scan_now(void) {
             continue;
         }
         const listener_key_t *key = order < 0 ? &cur.items[i++] : &g_listeners.items[j++];
-        swiptermd_mirror_entry_t e = {
-            .family = key->family,
-            .protocol = key->protocol,
-            .action = order < 0 ? SWIPTERMD_MIRROR_ADDED : SWIPTERMD_MIRROR_REMOVED,
-            .port = key->port,
-        };
-        memcpy(e.addr, key->addr, 16);
-        swiptermd_mirror_entry_encode(&w, &e);
-        added = added || order < 0;
+        swiptermd_mirror_entry_t *e = &entries[diff_count];
+        e->family = key->family;
+        e->protocol = key->protocol;
+        e->action = order < 0 ? SWIPTERMD_MIRROR_ADDED : SWIPTERMD_MIRROR_REMOVED;
+        e->port = key->port;
+        memcpy(e->addr, key->addr, 16);
+        if (order < 0) {
+            inodes[diff_count] = key->inode;
+            added++;
+        }
         diff_count++;
     }
+    if (added > 0)
+        resolve_owners(entries, inodes, diff_count, added);
+    free(inodes);
 
-    if (added) {
+    if (added > 0) {
         for (size_t i = g_pending_count; i-- > 0;) {
             if (g_pending[i].port == 0)
                 g_pending[i] = g_pending[--g_pending_count];
@@ -365,10 +431,18 @@ void sock_mirror_scan_now(void) {
     destroy_filter_update();
 
     if (diff_count > 0) {
-        swiptermd_put_be32(wire, diff_count);
-        ctrl_send_frame(SWIPTERMD_OP_MIRROR_UPDATE, 0, wire, (uint32_t)w.len);
+        size_t wire_cap = 4 + diff_count * SWIPTERMD_MIRROR_ENTRY_WIRE_SIZE;
+        uint8_t *wire = malloc(wire_cap);
+        if (wire) {
+            swiptermd_buf_w_t w = {.data = wire, .cap = wire_cap};
+            swiptermd_w_u32(&w, (uint32_t)diff_count);
+            for (size_t i = 0; i < diff_count; i++)
+                swiptermd_mirror_entry_encode(&w, &entries[i]);
+            ctrl_send_frame(SWIPTERMD_OP_MIRROR_UPDATE, 0, wire, (uint32_t)w.len);
+            free(wire);
+        }
     }
-    free(wire);
+    free(entries);
 }
 
 static void mirror_settle(int attempt) {
@@ -802,39 +876,20 @@ void sock_mirror_handle_incoming(int vsock_fd, uint32_t role, uint32_t resource_
         return;
     }
     bool udp = role == SWIPTERMD_STREAM_UDP_MIRROR;
-    uint8_t protocol = udp ? SWIPTERMD_MIRROR_UDP : SWIPTERMD_MIRROR_TCP;
 
     mirror_addr_t addr;
     memset(&addr, 0, sizeof(addr));
     socklen_t addr_len;
-    uint8_t *target;
-    size_t target_len;
-    const uint8_t *loopback;
     if (family == SWIPTERMD_MIRROR_AF_INET6) {
         addr.in6.sin6_family = AF_INET6;
         addr.in6.sin6_port = htons(port);
+        addr.in6.sin6_addr = in6addr_loopback;
         addr_len = sizeof(addr.in6);
-        target = addr.in6.sin6_addr.s6_addr;
-        target_len = sizeof(addr.in6.sin6_addr);
-        loopback = loopback6;
     } else {
         addr.in.sin_family = AF_INET;
         addr.in.sin_port = htons(port);
+        addr.in.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
         addr_len = sizeof(addr.in);
-        target = (uint8_t *)&addr.in.sin_addr;
-        target_len = sizeof(addr.in.sin_addr);
-        loopback = loopback4;
-    }
-    memcpy(target, loopback, target_len);
-    for (size_t i = 0; i < g_listeners.count; i++) {
-        const listener_key_t *l = &g_listeners.items[i];
-        if (l->family != family || l->protocol != protocol || l->port != port)
-            continue;
-        if (memcmp(l->addr, any_addr, target_len) == 0 || memcmp(l->addr, loopback, target_len) == 0) {
-            memcpy(target, loopback, target_len);
-            break;
-        }
-        memcpy(target, l->addr, target_len);
     }
 
     int tfd = guest_socket(addr.sa.sa_family, (udp ? SOCK_DGRAM : SOCK_STREAM) | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
