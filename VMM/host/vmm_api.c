@@ -3615,6 +3615,25 @@ int swipterm_create_directory(swipterm_runtime *rt, const char *path, uint32_t m
     return rc;
 }
 
+int swipterm_remove_file(swipterm_runtime *rt, const char *path) {
+    if (!rt || !path) {
+        return -LINUX_EINVAL;
+    }
+    size_t req_size = rpc_str_wire_size(path);
+    if (req_size > SWIPTERMD_MAX_BODY_LEN) {
+        return -LINUX_EINVAL;
+    }
+    uint8_t *req_buf = malloc(req_size);
+    if (!req_buf) {
+        return -LINUX_ENOMEM;
+    }
+    swiptermd_buf_w_t w = {.data = req_buf, .cap = req_size};
+    swiptermd_w_str(&w, path);
+    int rc = control_rpc_status(rt, SWIPTERMD_OP_FS_REMOVE, req_buf, (uint32_t)w.len);
+    free(req_buf);
+    return rc;
+}
+
 int swipterm_mount(swipterm_runtime *rt, const char *host_path, const char *guest_path, bool read_only) {
     if (!rt || !rt->vm || !host_path || !guest_path) {
         return -LINUX_EINVAL;

@@ -438,6 +438,27 @@ void fs_handle_mkdir(uint32_t req_id, const uint8_t *body, uint32_t len) {
     ctrl_send_err_reply(SWIPTERMD_OP_FS_MKDIR, req_id, err);
 }
 
+void fs_handle_remove(uint32_t req_id, const uint8_t *body, uint32_t len) {
+    swiptermd_buf_r_t r = {.data = body, .len = len};
+    char path[PATH_MAX];
+    if (!swiptermd_r_str_copy(&r, path, sizeof(path))) {
+        ctrl_send_err_reply(SWIPTERMD_OP_FS_REMOVE, req_id, -EINVAL);
+        return;
+    }
+
+    char name[NAME_MAX + 1];
+    int err = 0;
+    int pfd = fs_open_parent(path, name, sizeof(name));
+    if (pfd < 0) {
+        err = pfd;
+    } else {
+        if (unlinkat(pfd, name, 0) < 0)
+            err = -errno;
+        close(pfd);
+    }
+    ctrl_send_err_reply(SWIPTERMD_OP_FS_REMOVE, req_id, err);
+}
+
 static int check_dir_empty(const char *guest_path) {
     int dfd = fs_open_in_root(to_rel_path(guest_path), O_RDONLY | O_DIRECTORY, 0);
     if (dfd < 0)

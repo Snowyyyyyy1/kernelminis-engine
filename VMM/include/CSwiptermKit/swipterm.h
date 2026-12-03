@@ -172,6 +172,7 @@ int swipterm_read_file(swipterm_runtime *runtime, const char *path, void **data_
 int swipterm_write_file(swipterm_runtime *runtime, const char *path,
                         const void *data, size_t length, uint32_t mode);
 int swipterm_create_directory(swipterm_runtime *runtime, const char *path, uint32_t mode, bool intermediates);
+int swipterm_remove_file(swipterm_runtime *runtime, const char *path);
 int swipterm_mount(swipterm_runtime *runtime, const char *host_path, const char *guest_path, bool read_only);
 
 int swipterm_disk_attach(swipterm_runtime *runtime, const char *root_path, bool read_only, uint32_t *disk_out);

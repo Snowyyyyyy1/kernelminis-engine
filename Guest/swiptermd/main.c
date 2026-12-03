@@ -810,6 +810,9 @@ static void dispatch_ctrl_frame(const swiptermd_frame_hdr_t *hdr, const uint8_t 
     case SWIPTERMD_OP_FS_MKDIR:
         fs_handle_mkdir(hdr->req_id, body, hdr->body_len);
         break;
+    case SWIPTERMD_OP_FS_REMOVE:
+        fs_handle_remove(hdr->req_id, body, hdr->body_len);
+        break;
     case SWIPTERMD_OP_FS_MOUNT_VIRTIOFS:
         fs_handle_mount_virtiofs(hdr->req_id, body, hdr->body_len);
         break;

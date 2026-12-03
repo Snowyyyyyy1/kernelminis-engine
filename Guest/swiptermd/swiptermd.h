@@ -183,6 +183,7 @@ void fs_handle_stat(uint32_t req_id, const uint8_t *body, uint32_t len);
 void fs_handle_read(uint32_t req_id, const uint8_t *body, uint32_t len);
 void fs_handle_write(uint32_t req_id, const uint8_t *body, uint32_t len);
 void fs_handle_mkdir(uint32_t req_id, const uint8_t *body, uint32_t len);
+void fs_handle_remove(uint32_t req_id, const uint8_t *body, uint32_t len);
 void fs_handle_mount_virtiofs(uint32_t req_id, const uint8_t *body, uint32_t len);
 void fs_unmount_all(void);
 int fs_normalize_path(const char *in, char *out, size_t cap);

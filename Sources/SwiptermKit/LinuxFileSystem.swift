@@ -69,4 +69,10 @@ public struct LinuxFileSystem: Sendable {
             try check(swipterm_create_directory(runtimeHandle, path, permissions, withIntermediateDirectories))
         }
     }
+
+    public func removeFile(_ path: String) async throws {
+        try await runtime.withActiveHandleBlocking { runtimeHandle in
+            try check(swipterm_remove_file(runtimeHandle, path))
+        }
+    }
 }
