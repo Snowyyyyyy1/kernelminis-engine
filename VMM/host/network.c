@@ -27,6 +27,9 @@ struct swipterm_network {
     swipterm_network_listener *listeners;
     size_t listener_count;
     size_t listener_capacity;
+    swipterm_network_dns *dns;
+    size_t dns_count;
+    size_t dns_capacity;
 };
 
 swipterm_network *swipterm_network_create(void) {
@@ -78,6 +81,10 @@ void swipterm_network_release(swipterm_network *network) {
     pthread_rwlock_destroy(&network->device_lock);
     pthread_rwlock_destroy(&network->runtime_lock);
     pthread_mutex_destroy(&network->state_lock);
+    for (size_t i = 0; i < network->dns_count; i++) {
+        close(network->dns[i].fd);
+    }
+    free(network->dns);
     free(network->listeners);
     free(network);
 }
@@ -204,6 +211,46 @@ size_t swipterm_network_take_listeners(swipterm_network *network, swipterm_netwo
     size_t remaining = network->listener_count - count;
     memmove(network->listeners, network->listeners + count, remaining * sizeof(*listeners));
     network->listener_count = remaining;
+    pthread_mutex_unlock(&network->state_lock);
+    if (remaining > 0) {
+        swipterm_network_signal(network, SWIPTERM_NETWORK_WAKE_EVENT);
+    }
+    return count;
+}
+
+static void swipterm_network_accept_dns(swipterm_network *network, int fd, bool udp) {
+    pthread_mutex_lock(&network->state_lock);
+    if (network->dns_count == network->dns_capacity) {
+        size_t capacity = network->dns_capacity ? network->dns_capacity * 2 : 16;
+        swipterm_network_dns *dns = realloc(network->dns, capacity * sizeof(*dns));
+        if (!dns) {
+            pthread_mutex_unlock(&network->state_lock);
+            close(fd);
+            return;
+        }
+        network->dns = dns;
+        network->dns_capacity = capacity;
+    }
+    network->dns[network->dns_count++] = (swipterm_network_dns){.fd = fd, .udp = udp};
+    pthread_mutex_unlock(&network->state_lock);
+    swipterm_network_signal(network, SWIPTERM_NETWORK_WAKE_EVENT);
+}
+
+void swipterm_network_accept_dns_udp(void *ctx, int fd) {
+    swipterm_network_accept_dns(ctx, fd, true);
+}
+
+void swipterm_network_accept_dns_tcp(void *ctx, int fd) {
+    swipterm_network_accept_dns(ctx, fd, false);
+}
+
+size_t swipterm_network_take_dns(swipterm_network *network, swipterm_network_dns *conns, size_t capacity) {
+    pthread_mutex_lock(&network->state_lock);
+    size_t count = network->dns_count < capacity ? network->dns_count : capacity;
+    memcpy(conns, network->dns, count * sizeof(*conns));
+    size_t remaining = network->dns_count - count;
+    memmove(network->dns, network->dns + count, remaining * sizeof(*conns));
+    network->dns_count = remaining;
     pthread_mutex_unlock(&network->state_lock);
     if (remaining > 0) {
         swipterm_network_signal(network, SWIPTERM_NETWORK_WAKE_EVENT);

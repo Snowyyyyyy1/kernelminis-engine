@@ -25,7 +25,7 @@
 #define GUEST_IPV6_GATEWAY "fd53:7769:7074::1"
 #define GUEST_IPV6_ADDR "fd53:7769:7074::2"
 #define GUEST_IPV6_PREFIXLEN 126
-#define GUEST_DEFAULT_RESOLV_CONF "nameserver " GUEST_IPV4_GATEWAY "\nnameserver " GUEST_IPV6_GATEWAY "\n"
+#define GUEST_DEFAULT_RESOLV_CONF "nameserver " GUEST_IPV4_ADDR "\nnameserver " GUEST_IPV6_ADDR "\n"
 #define SESSIONS_ANCHOR_COMMAND "sessions-anchor"
 #define SESSIONS_READY_MESSAGE "X_SWIPTERM_SESSIONS=1"
 #define MANAGED_INIT_NAME "init"
@@ -224,6 +224,9 @@ void cuse_handle_reply(uint16_t opcode, uint32_t req_id, const uint8_t *body, ui
 void sock_mirror_init(void);
 void sock_mirror_scan_now(void);
 void sock_mirror_handle_incoming(int vsock_fd, uint32_t role, uint32_t resource_id);
+void stream_proxy_start(int vsock_fd, int tcp_fd, bool connecting);
+
+void dns_init(void);
 
 int clipboard_setup(void);
 void clipboard_shutdown(void);

@@ -50,6 +50,11 @@ typedef struct {
     bool session;
 } swipterm_network_listener;
 
+typedef struct {
+    int fd;
+    bool udp;
+} swipterm_network_dns;
+
 typedef struct virtio_dev virtio_dev_t;
 
 swipterm_network *swipterm_network_create(void);
@@ -65,6 +70,9 @@ int swipterm_network_push_rx(swipterm_network *network, const uint8_t *frame, si
 uint64_t swipterm_network_features(swipterm_network *network);
 size_t swipterm_network_take_listeners(swipterm_network *network, swipterm_network_listener *listeners,
                                        size_t capacity, bool *reset_out);
+void swipterm_network_accept_dns_udp(void *ctx, int fd);
+void swipterm_network_accept_dns_tcp(void *ctx, int fd);
+size_t swipterm_network_take_dns(swipterm_network *network, swipterm_network_dns *conns, size_t capacity);
 int swipterm_network_bridge(swipterm_network *network, bool udp, bool inet6, int fd, uint16_t port);
 
 #endif

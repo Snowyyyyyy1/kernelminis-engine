@@ -12,6 +12,7 @@ import (
 	"time"
 
 	E "github.com/sagernet/sing/common/exceptions"
+	"github.com/swipt-automation/SwiptermKit/internal/vmm"
 
 	mDNS "github.com/miekg/dns"
 )
@@ -131,7 +132,17 @@ func rewriteLocalAnswers(answers []mDNS.RR) {
 	}
 }
 
-func (s *Stack) serveDNSStream(ctx context.Context, conn net.Conn) error {
+func (s *Stack) serveDNSConn(dns vmm.DNSConn) {
+	conn, err := net.FileConn(dns.File)
+	dns.File.Close()
+	if err != nil {
+		return
+	}
+	defer conn.Close()
+	_ = s.serveDNSStream(s.ctx, conn, dns.UDP)
+}
+
+func (s *Stack) serveDNSStream(ctx context.Context, conn net.Conn, udp bool) error {
 	var length [2]byte
 	for {
 		_, err := io.ReadFull(conn, length[:])
@@ -149,7 +160,14 @@ func (s *Stack) serveDNSStream(ctx context.Context, conn net.Conn) error {
 			return err
 		}
 		response := s.exchangeDNS(ctx, &query)
-		response.Truncate(mDNS.MaxMsgSize)
+		maxLength := mDNS.MaxMsgSize
+		if udp {
+			maxLength = mDNS.MinMsgSize
+			if opt := query.IsEdns0(); opt != nil {
+				maxLength = max(maxLength, int(opt.UDPSize()))
+			}
+		}
+		response.Truncate(maxLength)
 		packet, err = response.Pack()
 		if err != nil {
 			return err

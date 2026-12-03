@@ -154,6 +154,20 @@ func (n *Network) TakeListeners(listeners []Listener) ([]Listener, bool) {
 	return listeners, bool(reset)
 }
 
+type DNSConn struct {
+	UDP  bool
+	File *os.File
+}
+
+func (n *Network) TakeDNS(conns []DNSConn) []DNSConn {
+	var raw [16]C.swipterm_network_dns
+	count := int(C.swipterm_network_take_dns(n.handle, &raw[0], C.size_t(len(raw))))
+	for _, entry := range raw[:count] {
+		conns = append(conns, DNSConn{UDP: bool(entry.udp), File: os.NewFile(uintptr(entry.fd), "dns")})
+	}
+	return conns
+}
+
 func (n *Network) Bridge(udp bool, inet6 bool, fd int, port uint16) error {
 	rc := C.swipterm_network_bridge(n.handle, C.bool(udp), C.bool(inet6), C.int(fd), C.uint16_t(port))
 	if rc < 0 {

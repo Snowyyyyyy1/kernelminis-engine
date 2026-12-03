@@ -919,17 +919,21 @@ void sock_mirror_handle_incoming(int vsock_fd, uint32_t role, uint32_t resource_
         return;
     }
 
+    stream_proxy_start(vsock_fd, tfd, r < 0);
+}
+
+void stream_proxy_start(int vsock_fd, int tcp_fd, bool connecting) {
     tcp_proxy_t *p = calloc(1, sizeof(*p));
     if (!p) {
-        close(tfd);
+        close(tcp_fd);
         close(vsock_fd);
         return;
     }
     p->vsock_fd = vsock_fd;
-    p->tcp_fd = tfd;
-    p->connecting = (r < 0);
+    p->tcp_fd = tcp_fd;
+    p->connecting = connecting;
 
-    if (ev_add(&p->vsock_ev, vsock_fd, p->connecting ? 0 : EPOLLIN, on_tcp_proxy_event, p) < 0 ||
-        ev_add(&p->tcp_ev, tfd, p->connecting ? EPOLLOUT : EPOLLIN, on_tcp_proxy_event, p) < 0)
+    if (ev_add(&p->vsock_ev, vsock_fd, connecting ? 0 : EPOLLIN, on_tcp_proxy_event, p) < 0 ||
+        ev_add(&p->tcp_ev, tcp_fd, connecting ? EPOLLOUT : EPOLLIN, on_tcp_proxy_event, p) < 0)
         tcp_proxy_destroy(p);
 }

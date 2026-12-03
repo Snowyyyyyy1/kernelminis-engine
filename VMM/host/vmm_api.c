@@ -2269,7 +2269,9 @@ static int start_machine(swipterm_runtime *rt, const char *save_path) {
         return -LINUX_ENODEV;
     }
     if (virtio_vsock_listen_host(rt->vsock, SWIPTERMD_CONTROL_PORT, NULL, NULL) != 0 ||
-        virtio_vsock_listen_host(rt->vsock, SWIPTERMD_DATA_PORT, on_data_stream_accept, rt) != 0) {
+        virtio_vsock_listen_host(rt->vsock, SWIPTERMD_DATA_PORT, on_data_stream_accept, rt) != 0 ||
+        virtio_vsock_listen_host(rt->vsock, SWIPTERMD_DNS_UDP_PORT, swipterm_network_accept_dns_udp, rt->network) != 0 ||
+        virtio_vsock_listen_host(rt->vsock, SWIPTERMD_DNS_TCP_PORT, swipterm_network_accept_dns_tcp, rt->network) != 0) {
         return -LINUX_EIO;
     }
     swipterm_network_set_runtime(rt->network, rt->vsock);

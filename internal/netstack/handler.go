@@ -7,14 +7,9 @@ import (
 
 	"github.com/sagernet/sing-tun"
 	"github.com/sagernet/sing-tun/gtcpip/header"
-	"github.com/sagernet/sing/common/buf"
 	M "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
-
-	mDNS "github.com/miekg/dns"
 )
-
-const dnsPort = 53
 
 func (s *Stack) JudgeFlow(network uint8, source netip.AddrPort, destination netip.AddrPort, firstPacket []byte) tun.FlowVerdict {
 	address := destination.Addr()
@@ -32,12 +27,6 @@ func (s *Stack) JudgeFlow(network uint8, source netip.AddrPort, destination neti
 	if address == inet4Gateway || address == inet6Gateway {
 		tcp := network == uint8(header.TCPProtocolNumber)
 		udp := network == uint8(header.UDPProtocolNumber)
-		if destination.Port() == dnsPort {
-			if udp {
-				return tun.FlowVerdict{Action: tun.ActionHijackDNS}
-			}
-			return tun.FlowVerdict{Action: tun.ActionAccept}
-		}
 		if (tcp || udp) && !s.mirror.hasHostListener(udp, address.Is6(), destination.Port()) && (tcp || hostServesUDP(address.Is6(), destination.Port())) {
 			return tun.FlowVerdict{Action: tun.ActionAccept}
 		}
@@ -59,38 +48,13 @@ func hostServesUDP(inet6 bool, port uint16) bool {
 }
 
 func (s *Stack) NewDNSPacket(payload []byte, source M.Socksaddr, destination M.Socksaddr, writer N.PacketWriter) {
-	var query mDNS.Msg
-	if query.Unpack(payload) != nil {
-		return
-	}
-	go func() {
-		response := s.exchangeDNS(s.ctx, &query)
-		maxLength := mDNS.MinMsgSize
-		opt := query.IsEdns0()
-		if opt != nil {
-			maxLength = max(maxLength, int(opt.UDPSize()))
-		}
-		response.Truncate(maxLength)
-		packet, err := response.Pack()
-		if err == nil {
-			writer.WritePacket(buf.As(packet), destination)
-		}
-	}()
 }
 
 func (s *Stack) NewConnectionEx(ctx context.Context, conn net.Conn, source M.Socksaddr, destination M.Socksaddr, onClose N.CloseHandlerFunc) {
 	switch destination.Addr {
 	case inet4Gateway:
-		if destination.Port == dnsPort {
-			closeHandler(conn, onClose)(s.serveDNSStream(ctx, conn))
-			return
-		}
 		destination.Addr = netip.AddrFrom4([4]byte{127, 0, 0, 1})
 	case inet6Gateway:
-		if destination.Port == dnsPort {
-			closeHandler(conn, onClose)(s.serveDNSStream(ctx, conn))
-			return
-		}
 		destination.Addr = netip.IPv6Loopback()
 	}
 	s.connection.NewConnection(ctx, conn.(*tun.GoConn), destination, onClose)

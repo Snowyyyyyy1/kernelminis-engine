@@ -487,17 +487,25 @@ void ns_close_namespaces(void) {
     }
 }
 
+static void claim_resolv_conf(void) {
+    int etc = fs_open_in_root("etc", O_PATH | O_DIRECTORY, 0);
+    if (etc < 0) {
+        boot_err_log("open /etc", etc);
+        return;
+    }
+    if ((unlinkat(etc, "resolv.conf", 0) < 0 && errno != ENOENT) ||
+        symlinkat("../run/host/resolv.conf", etc, "resolv.conf") < 0)
+        boot_err_log("link /etc/resolv.conf", -errno);
+    close(etc);
+}
+
 static void prepare_managed_root(void) {
-    int rc = fs_write_file_jailed("/etc/resolv.conf", (const uint8_t *)GUEST_DEFAULT_RESOLV_CONF,
-                                  sizeof(GUEST_DEFAULT_RESOLV_CONF) - 1, 0644, false);
-    if (rc < 0)
-        boot_err_log("write /etc/resolv.conf", rc);
     struct stat st;
     if (g_daemon.hostname[0] != '\0') {
         if (fstatat(g_daemon.root_fd, "etc/hostname", &st, AT_SYMLINK_NOFOLLOW) < 0 || st.st_size == 0) {
             char line[sizeof(g_daemon.hostname) + 1];
             int line_len = snprintf(line, sizeof(line), "%s\n", g_daemon.hostname);
-            rc = fs_write_file_jailed("/etc/hostname", (const uint8_t *)line, (size_t)line_len, 0644, false);
+            int rc = fs_write_file_jailed("/etc/hostname", (const uint8_t *)line, (size_t)line_len, 0644, false);
             if (rc < 0)
                 boot_err_log("write /etc/hostname", rc);
         } else {
@@ -547,6 +555,7 @@ void ns_handle_start_init(uint32_t req_id, const uint8_t *body, uint32_t len) {
 
     int pts_num = -1;
     int rc = 0;
+    claim_resolv_conf();
     if (mode == SWIPTERMD_INIT_PROCESS) {
         rc = console_open(has_console != 0, console_token, &pts_num);
         if (rc == 0)

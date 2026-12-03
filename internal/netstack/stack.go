@@ -148,10 +148,17 @@ func (s *Stack) loopTransmit() {
 }
 
 func (s *Stack) loopEvents() {
-	var listeners []vmm.Listener
+	var (
+		listeners []vmm.Listener
+		dns       []vmm.DNSConn
+	)
 	for {
 		var reset bool
 		listeners, reset = s.network.TakeListeners(listeners[:0])
+		dns = s.network.TakeDNS(dns[:0])
+		for _, conn := range dns {
+			go s.serveDNSConn(conn)
+		}
 		features := s.network.Features()
 		s.tun.SetOffload(features&vmm.FeatureGuestChecksum != 0,
 			features&vmm.FeatureGuestTSO4 != 0 && features&vmm.FeatureGuestTSO6 != 0,

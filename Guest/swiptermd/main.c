@@ -1108,6 +1108,7 @@ int main(int argc, char **argv) {
         ev_add(&g_data_listen_ev, g_daemon.data_listen_fd, EPOLLIN, on_data_accept, NULL);
 
     sock_mirror_init();
+    dns_init();
 
     uint32_t caps = SWIPTERMD_CAP_USAGE | SWIPTERMD_CAP_RECLAIM;
     if (cuse_available())

@@ -22,6 +22,8 @@
 #define CGROUP_PLAIN_SESSIONS CGROUP_MACHINE "/swipterm-sessions"
 #define SESSIONS_UNIT "swipterm-sessions.service"
 #define SYSTEMD_CONTROL GUEST_ROOT "/run/systemd/system.control"
+#define STRINGIFY_VALUE(value) #value
+#define STRINGIFY(value) STRINGIFY_VALUE(value)
 
 static const unsigned long api_mount_flags = MS_NOSUID | MS_NODEV | MS_NOEXEC;
 
@@ -425,16 +427,20 @@ static int assemble_run(void) {
         "[Service]\n"
         "ExecStart=" GUEST_TOOL_PATH " " SESSIONS_ANCHOR_COMMAND "\n"
         "Delegate=yes\n";
-    static const char fallback_network[] =
+    static const char guest_network[] =
         "[Match]\n"
         "Name=eth0\n"
         "\n"
         "[Network]\n"
-        "DHCP=ipv4\n"
-        "IPv6AcceptRA=yes\n"
+        "DHCP=no\n"
+        "IPv6AcceptRA=no\n"
         "KeepConfiguration=static\n"
-        "DNS=" GUEST_IPV4_GATEWAY "\n"
-        "DNS=" GUEST_IPV6_GATEWAY "\n";
+        "Address=" GUEST_IPV4_ADDR "/" STRINGIFY(GUEST_IPV4_PREFIXLEN) "\n"
+        "Gateway=" GUEST_IPV4_GATEWAY "\n"
+        "Address=" GUEST_IPV6_ADDR "/" STRINGIFY(GUEST_IPV6_PREFIXLEN) "\n"
+        "Gateway=" GUEST_IPV6_GATEWAY "\n"
+        "DNS=" GUEST_IPV4_ADDR "\n"
+        "DNS=" GUEST_IPV6_ADDR "\n";
     const int create = O_CREAT | O_EXCL;
     int rc = write_file(AT_FDCWD, GUEST_ROOT GUEST_RUN_HOST "/container-manager", "lxc\n", create, 0444);
     if (rc == 0)
@@ -444,7 +450,7 @@ static int assemble_run(void) {
     if (rc == 0)
         rc = write_file(AT_FDCWD, SYSTEMD_CONTROL "/" SESSIONS_UNIT, sessions_unit, create, 0644);
     if (rc == 0)
-        rc = write_file(AT_FDCWD, GUEST_ROOT "/run/systemd/network/99-swipterm-eth0.network", fallback_network,
+        rc = write_file(AT_FDCWD, GUEST_ROOT "/run/systemd/network/00-swipterm-eth0.network", guest_network,
                         create, 0644);
     if (rc < 0)
         return rc;
