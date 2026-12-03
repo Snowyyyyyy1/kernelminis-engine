@@ -37,8 +37,16 @@ int swipterm_root_builder_list(swipterm_root_builder *builder, const char *path,
 bool swipterm_root_builder_finish(swipterm_root_builder *builder, char **error_message);
 void swipterm_root_builder_free(swipterm_root_builder *builder);
 
-bool swipterm_root_export(const char *root_path, const char *archive_path,
-                          void *context, swipterm_progress_handler progress, char **error_message);
+int swipterm_root_builder_remove(swipterm_root_builder *builder, const char *path);
+
+typedef struct {
+    const char *path;
+    const void *data;
+    size_t size;
+} swipterm_export_file;
+
+bool swipterm_root_export(const char *root_path, const char *archive_path, const swipterm_export_file *files,
+                          size_t file_count, void *context, swipterm_progress_handler progress, char **error_message);
 
 swipterm_archive *swipterm_archive_open(const char *path, char **error_message);
 int swipterm_archive_next(swipterm_archive *archive, const char **name_out, char **error_message);

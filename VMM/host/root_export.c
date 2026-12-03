@@ -11,6 +11,7 @@
 #include <string.h>
 #include <sys/file.h>
 #include <sys/stat.h>
+#include <time.h>
 #include <unistd.h>
 
 typedef struct export_state {
@@ -21,8 +22,19 @@ typedef struct export_state {
     uint64_t done;
     void *context;
     swipterm_progress_handler progress;
+    const swipterm_export_file *files;
+    size_t file_count;
     bool archive_failed;
 } export_state_t;
+
+static bool export_replaced(const export_state_t *st, const char *path) {
+    for (size_t i = 0; i < st->file_count; i++) {
+        if (path[0] == '.' && strcmp(path + 1, st->files[i].path) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
 
 static int report_progress(export_state_t *st) {
     if (!st->progress) {
@@ -33,10 +45,9 @@ static int report_progress(export_state_t *st) {
 }
 
 static int count_export_entry(void *ctx, const char *path, const ext4_entry_info_t *info) {
-    (void)path;
     export_state_t *st = ctx;
     const ext4_node_t *node = &info->node;
-    if (S_ISSOCK(node->mode)) {
+    if (S_ISSOCK(node->mode) || export_replaced(st, path)) {
         return report_progress(st);
     }
     uint64_t bytes = S_ISREG(node->mode) ? node->size : 0;
@@ -149,7 +160,7 @@ static int add_posix_acl(struct archive_entry *entry, int type, const ext4_xattr
 static int export_entry(void *ctx, const char *path, const ext4_entry_info_t *info) {
     export_state_t *st = ctx;
     const ext4_node_t *node = &info->node;
-    if (S_ISSOCK(node->mode)) {
+    if (S_ISSOCK(node->mode) || export_replaced(st, path)) {
         return 0;
     }
     struct archive_entry *entry = archive_entry_new();
@@ -225,8 +236,36 @@ static int export_entry(void *ctx, const char *path, const ext4_entry_info_t *in
     return report_progress(st);
 }
 
-bool swipterm_root_export(const char *root_path, const char *archive_path,
-                          void *context, swipterm_progress_handler progress, char **error_message) {
+static int export_files(export_state_t *st) {
+    for (size_t i = 0; i < st->file_count; i++) {
+        const swipterm_export_file *file = &st->files[i];
+        char *path = NULL;
+        if (asprintf(&path, ".%s", file->path) < 0) {
+            return -ENOMEM;
+        }
+        struct archive_entry *entry = archive_entry_new();
+        if (!entry) {
+            free(path);
+            return -ENOMEM;
+        }
+        archive_entry_set_pathname(entry, path);
+        free(path);
+        archive_entry_set_mode(entry, S_IFREG | 0644);
+        archive_entry_set_size(entry, (la_int64_t)file->size);
+        archive_entry_set_mtime(entry, time(NULL), 0);
+        int r = archive_write_header(st->a, entry);
+        archive_entry_free(entry);
+        if ((r != ARCHIVE_OK && r != ARCHIVE_WARN) ||
+            (file->size > 0 && archive_write_data(st->a, file->data, file->size) != (la_ssize_t)file->size)) {
+            st->archive_failed = true;
+            return -EIO;
+        }
+    }
+    return 0;
+}
+
+bool swipterm_root_export(const char *root_path, const char *archive_path, const swipterm_export_file *files,
+                          size_t file_count, void *context, swipterm_progress_handler progress, char **error_message) {
     if (error_message) {
         *error_message = NULL;
     }
@@ -258,7 +297,7 @@ bool swipterm_root_export(const char *root_path, const char *archive_path,
         return false;
     }
 
-    export_state_t st = {.context = context, .progress = progress};
+    export_state_t st = {.context = context, .progress = progress, .files = files, .file_count = file_count};
     bool ok = false;
     int archive_fd = -1;
     int rc = ext4_fs_open(disk_fd, &st.fs);
@@ -299,7 +338,7 @@ bool swipterm_root_export(const char *root_path, const char *archive_path,
     }
     if (archive_write_open_fd(st.a, archive_fd) != ARCHIVE_OK) {
         set_error_detail(error_message, "failed to create archive", archive_error_string(st.a));
-    } else if ((rc = ext4_fs_walk(st.fs, export_entry, &st)) != 0) {
+    } else if ((rc = ext4_fs_walk(st.fs, export_entry, &st)) != 0 || (rc = export_files(&st)) != 0) {
         set_error_detail(error_message, "failed to export root",
                          st.archive_failed ? archive_error_string(st.a) : strerror(-rc));
         archive_write_fail(st.a);

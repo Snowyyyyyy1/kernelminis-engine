@@ -46,11 +46,30 @@ public struct LinuxRootImage: Sendable {
         return Data(bytesNoCopy: data!, count: size, deallocator: .free)
     }
 
-    public static func export(from root: URL, to archive: URL, progress: @escaping @Sendable (Double) -> Void) async throws {
+    public static func export(
+        from root: URL,
+        to archive: URL,
+        adding files: [String: Data] = [:],
+        progress: @escaping @Sendable (Double) -> Void
+    ) async throws {
         try await run(progress) { context, report, message in
-            root.withUnsafeFileSystemRepresentation { rootPath in
+            let entries = files.map { path, contents in
+                let buffer = UnsafeMutableRawBufferPointer.allocate(byteCount: max(contents.count, 1), alignment: 1)
+                contents.copyBytes(to: buffer)
+                return (path: strdup(path)!, buffer: buffer, size: contents.count)
+            }
+            defer {
+                for entry in entries {
+                    free(entry.path)
+                    entry.buffer.deallocate()
+                }
+            }
+            let exported = entries.map { swipterm_export_file(path: $0.path, data: $0.buffer.baseAddress, size: $0.size) }
+            return root.withUnsafeFileSystemRepresentation { rootPath in
                 archive.withUnsafeFileSystemRepresentation { archivePath in
-                    swipterm_root_export(rootPath, archivePath, context, report, message)
+                    exported.withUnsafeBufferPointer { files in
+                        swipterm_root_export(rootPath, archivePath, files.baseAddress, files.count, context, report, message)
+                    }
                 }
             }
         }
@@ -220,6 +239,10 @@ public final class LinuxRootImageBuilder: @unchecked Sendable {
             swipterm_root_builder_write(handle, path, buffer.baseAddress, buffer.count, permissions)
         }
         try check(code)
+    }
+
+    public func remove(_ path: String) throws {
+        try check(swipterm_root_builder_remove(handle, path))
     }
 
     public func finish() async throws {

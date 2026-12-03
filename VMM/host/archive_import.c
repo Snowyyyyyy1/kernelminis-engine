@@ -1479,6 +1479,27 @@ int swipterm_root_builder_read(swipterm_root_builder *b, const char *path, void 
     return 0;
 }
 
+int swipterm_root_builder_remove(swipterm_root_builder *b, const char *path) {
+    if (b->failed || b->finished) {
+        return -LINUX_EINVAL;
+    }
+    vfs_node_t *parent = NULL;
+    const char *leaf = NULL;
+    size_t leaf_len = 0;
+    if (!vfs_resolve_parent(b->root, &b->st, path, false, &parent, &leaf, &leaf_len) || !parent) {
+        return -LINUX_ENOENT;
+    }
+    vfs_dirent_t *existing = vfs_dir_find(parent, leaf, leaf_len);
+    if (!existing) {
+        return -LINUX_ENOENT;
+    }
+    if (S_ISDIR(existing->node->mode)) {
+        return -LINUX_EISDIR;
+    }
+    vfs_dir_remove(parent, leaf, leaf_len);
+    return 0;
+}
+
 int swipterm_root_builder_list(swipterm_root_builder *b, const char *path, char ***names_out, size_t *count_out) {
     *names_out = NULL;
     *count_out = 0;
