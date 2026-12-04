@@ -13,7 +13,6 @@ import (
 	"time"
 
 	E "github.com/sagernet/sing/common/exceptions"
-	N "github.com/sagernet/sing/common/network"
 	"github.com/swipt-automation/SwiptermKit/internal/vmm"
 
 	"golang.org/x/sys/unix"
@@ -361,7 +360,11 @@ func (m *portMirror) listenOutbound(source netip.AddrPort) (*spliceSocket, bool,
 		host.attached = true
 		return host.socket, true, nil
 	}
-	conn, err := net.ListenUDP(N.NetworkUDP, nil)
+	network := "udp4"
+	if source.Addr().Is6() {
+		network = "udp6"
+	}
+	conn, err := net.ListenUDP(network, nil)
 	if err != nil {
 		return nil, false, err
 	}

@@ -17,7 +17,6 @@ import (
 
 const (
 	udpTimeout     = 5 * time.Minute
-	icmpFlowMax    = 1024
 	transmitFrames = 256
 	transmitArena  = 8 * vmm.MaxFrame
 )
@@ -57,7 +56,7 @@ func New() (*Stack, error) {
 		ctx:     ctx,
 		cancel:  cancel,
 		network: network,
-		icmp:    ping.NewPort(ctx, logger.NOP(), nil, udpTimeout, icmpFlowMax),
+		icmp:    ping.NewPort(ctx, logger.NOP(), nil, udpTimeout),
 		dns:     &dnsResolver{ctx: ctx, queries: make(map[uint64]*dnsPendingQuery)},
 	}
 	s.tun = tun.NewMemoryTun(tun.MemoryTunOptions{
@@ -78,13 +77,14 @@ func New() (*Stack, error) {
 			Inet4Address: []netip.Prefix{netip.PrefixFrom(inet4Gateway, inet4Prefix.Bits())},
 			Inet6Address: []netip.Prefix{netip.PrefixFrom(inet6Gateway, inet6Prefix.Bits())},
 		},
-		UDPTimeout:    udpTimeout,
-		ICMPTimeout:   udpTimeout,
-		UDPMapping:    tun.NATMappingEndpointIndependent,
-		UDPFiltering:  tun.NATFilteringEndpointIndependent,
-		Handler:       s,
-		Logger:        logger.NOP(),
-		BufferProfile: tun.BufferProfileFull,
+		UDPTimeout:       udpTimeout,
+		ICMPTimeout:      udpTimeout,
+		UDPMapping:       tun.NATMappingEndpointIndependent,
+		UDPFiltering:     tun.NATFilteringEndpointIndependent,
+		ForwardMulticast: true,
+		Handler:          s,
+		Logger:           logger.NOP(),
+		BufferProfile:    tun.BufferProfileFull,
 	})
 	if err == nil {
 		err = s.stack.Start()

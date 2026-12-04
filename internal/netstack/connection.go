@@ -12,6 +12,8 @@ import (
 	"github.com/sagernet/sing-tun"
 	M "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
+
+	"golang.org/x/sys/unix"
 )
 
 const (
@@ -53,6 +55,17 @@ func (m *ConnectionManager) NewPacketConnection(conn *tun.UDPNatConn, source net
 		N.CloseOnHandshakeFailure(conn, onClose, err)
 		return
 	}
+	if index := multicastInterfaceIndex(); index != 0 {
+		if raw, rawErr := remote.SyscallConn(); rawErr == nil {
+			_ = raw.Control(func(descriptor uintptr) {
+				if source.Addr().Is6() {
+					_ = unix.SetsockoptInt(int(descriptor), unix.IPPROTO_IPV6, unix.IPV6_MULTICAST_IF, index)
+				} else {
+					_ = unix.SetsockoptInt(int(descriptor), unix.IPPROTO_IP, unix.IP_MULTICAST_IFINDEX, index)
+				}
+			})
+		}
+	}
 	closeConn := closeHandler(conn, onClose)
 	onClose = func(err error) {
 		closeConn(err)
@@ -75,6 +88,33 @@ func (m *ConnectionManager) NewPacketConnection(conn *tun.UDPNatConn, source net
 		remote.Close()
 		onClose(net.ErrClosed)
 	}
+}
+
+func multicastInterfaceIndex() int {
+	interfaces, err := net.Interfaces()
+	if err != nil {
+		return 0
+	}
+	const required = net.FlagUp | net.FlagBroadcast | net.FlagMulticast
+	for _, networkInterface := range interfaces {
+		if networkInterface.Flags&required != required || networkInterface.Flags&(net.FlagLoopback|net.FlagPointToPoint) != 0 {
+			continue
+		}
+		addresses, err := networkInterface.Addrs()
+		if err != nil {
+			continue
+		}
+		for _, address := range addresses {
+			ipNet, ok := address.(*net.IPNet)
+			if !ok {
+				continue
+			}
+			if parsed, valid := netip.AddrFromSlice(ipNet.IP); valid && parsed.Unmap().IsGlobalUnicast() {
+				return networkInterface.Index
+			}
+		}
+	}
+	return 0
 }
 
 func closeHandler(conn io.Closer, onClose N.CloseHandlerFunc) N.CloseHandlerFunc {

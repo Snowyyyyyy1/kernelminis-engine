@@ -6,7 +6,7 @@ require (
 	github.com/miekg/dns v1.1.72
 	github.com/sagernet/gomobile v0.1.13
 	github.com/sagernet/sing v0.9.7-0.20261110095940-27b73774b240
-	github.com/sagernet/sing-tun v0.9.7-0.20261129081803-81cee4fb3a72
+	github.com/sagernet/sing-tun v0.9.7-0.20261204115249-8b7d7d5de8e8
 	golang.org/x/sync v0.20.0
 	golang.org/x/sys v0.47.0
 )
