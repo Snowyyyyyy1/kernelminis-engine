@@ -18,6 +18,7 @@ type MirrorProcess struct {
 	Address netip.Addr
 	PID     uint32
 	Name    string
+	Session bool
 }
 
 type MirrorBinding struct {
@@ -58,6 +59,7 @@ func (s *Stack) MirrorStatus() []MirrorStatus {
 			Address: listener.address.Addr(),
 			PID:     owner.pid,
 			Name:    owner.name,
+			Session: owner.session,
 		})
 	}
 	for key, binding := range m.bindings {

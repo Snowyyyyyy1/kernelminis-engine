@@ -28,6 +28,7 @@ public struct LinuxNetworkStatus: Sendable, Equatable {
         public let address: String
         public let pid: Int32?
         public let name: String?
+        public let isSession: Bool
     }
 
     public struct Binding: Sendable, Equatable {
@@ -59,7 +60,8 @@ extension LinuxRuntime {
                         return LinuxNetworkStatus.Process(
                             address: process.address,
                             pid: process.pid == 0 ? nil : process.pid,
-                            name: process.name.isEmpty ? nil : process.name
+                            name: process.name.isEmpty ? nil : process.name,
+                            isSession: process.session
                         )
                     },
                     bindings: (0 ..< port.bindingCount()).map { index in

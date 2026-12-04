@@ -31,6 +31,7 @@ type NetworkProcess struct {
 	Address string
 	PID     int32
 	Name    string
+	Session bool
 }
 
 type NetworkBinding struct {
@@ -92,7 +93,7 @@ func (p *NetworkPort) ProcessCount() int32 {
 
 func (p *NetworkPort) Process(index int32) *NetworkProcess {
 	process := p.status.Processes[index]
-	return &NetworkProcess{Address: process.Address.String(), PID: int32(process.PID), Name: process.Name}
+	return &NetworkProcess{Address: process.Address.String(), PID: int32(process.PID), Name: process.Name, Session: process.Session}
 }
 
 func (p *NetworkPort) BindingCount() int32 {
