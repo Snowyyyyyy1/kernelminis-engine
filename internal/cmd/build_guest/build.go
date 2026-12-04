@@ -19,6 +19,8 @@ import (
 	"github.com/sagernet/sing/common"
 	E "github.com/sagernet/sing/common/exceptions"
 	"github.com/swipt-automation/SwiptermKit/internal/tool"
+
+	"golang.org/x/sync/errgroup"
 )
 
 const (
@@ -106,19 +108,26 @@ func (b *builder) build() error {
 	if err != nil {
 		return err
 	}
-	for _, step := range []func() error{
-		b.prepareE2fsprogs,
-		b.buildE2fsprogs,
-		b.buildBPF,
-		b.buildDaemons,
-		b.buildInitramfs,
-	} {
-		err = step()
+	var group errgroup.Group
+	group.Go(func() error {
+		err := b.prepareE2fsprogs()
 		if err != nil {
 			return err
 		}
+		return b.buildE2fsprogs()
+	})
+	group.Go(func() error {
+		err := b.buildBPF()
+		if err != nil {
+			return err
+		}
+		return b.buildDaemons()
+	})
+	err = group.Wait()
+	if err != nil {
+		return err
 	}
-	return nil
+	return b.buildInitramfs()
 }
 
 func (b *builder) prepareE2fsprogs() error {
@@ -178,13 +187,22 @@ func (b *builder) buildE2fsprogs() error {
 	for _, command := range []*exec.Cmd{
 		configure,
 		exec.Command("make", "-C", directory, "-s", "-j"+b.jobs, "libs"),
-		exec.Command("make", "-C", filepath.Join(directory, "misc"), "-s", "tune2fs.static"),
-		exec.Command("make", "-C", filepath.Join(directory, "e2fsck"), "-s", "e2fsck.static"),
 	} {
 		err = tool.Run(command)
 		if err != nil {
 			return err
 		}
+	}
+	var toolsGroup errgroup.Group
+	toolsGroup.Go(func() error {
+		return tool.Run(exec.Command("make", "-C", filepath.Join(directory, "misc"), "-s", "-j"+b.jobs, "tune2fs.static"))
+	})
+	toolsGroup.Go(func() error {
+		return tool.Run(exec.Command("make", "-C", filepath.Join(directory, "e2fsck"), "-s", "-j"+b.jobs, "e2fsck.static"))
+	})
+	err = toolsGroup.Wait()
+	if err != nil {
+		return err
 	}
 	for name, built := range map[string]string{
 		"tune2fs": filepath.Join(directory, "misc", "tune2fs.static"),
@@ -290,18 +308,20 @@ func (b *builder) buildDaemons() error {
 	for _, name := range standalone {
 		programs[name] = []string{filepath.Join(guestPath, "swiptermd", name+".c")}
 	}
+	var group errgroup.Group
+	group.SetLimit(runtime.NumCPU())
 	for name, programSources := range programs {
-		output := filepath.Join(buildPath, name)
-		arguments := slices.Concat(b.compiler[1:], staticCFlags, []string{"-I" + buildPath}, programSources, []string{"-o", output}, staticLDFlags)
-		err = tool.Run(exec.Command(b.compiler[0], arguments...))
-		if err == nil {
-			err = tool.Run(exec.Command("strip", "-s", output))
-		}
-		if err != nil {
+		group.Go(func() error {
+			output := filepath.Join(buildPath, name)
+			arguments := slices.Concat(b.compiler[1:], staticCFlags, []string{"-I" + buildPath}, programSources, []string{"-o", output}, staticLDFlags)
+			err := tool.Run(exec.Command(b.compiler[0], arguments...))
+			if err == nil {
+				err = tool.Run(exec.Command("strip", "-s", output))
+			}
 			return err
-		}
+		})
 	}
-	return nil
+	return group.Wait()
 }
 
 func (b *builder) buildInitramfs() error {

@@ -2,7 +2,9 @@ package main
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"debug/buildinfo"
+	"encoding/hex"
 	"go/build"
 	"log"
 	"os"
@@ -12,6 +14,8 @@ import (
 	"runtime/debug"
 	"slices"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"text/template"
 
 	_ "github.com/sagernet/gomobile"
@@ -110,32 +114,70 @@ var infoPlist = template.Must(template.New("Info.plist").Parse(`<?xml version="1
 </plist>
 `))
 
+type fileHasher struct {
+	access  sync.Mutex
+	digests map[string]string
+}
+
+func newFileHasher() *fileHasher {
+	return &fileHasher{digests: make(map[string]string)}
+}
+
+func (h *fileHasher) sum(path string) (string, error) {
+	h.access.Lock()
+	cached, ok := h.digests[path]
+	h.access.Unlock()
+	if ok {
+		return cached, nil
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return "", err
+	}
+	sum := sha256.Sum256(data)
+	encoded := hex.EncodeToString(sum[:])
+	h.access.Lock()
+	h.digests[path] = encoded
+	h.access.Unlock()
+	return encoded, nil
+}
+
 func main() {
-	err := prepareInputs()
-	if err == nil {
-		err = installGomobile()
+	err := os.RemoveAll(slicesPath)
+	if err != nil {
+		log.Fatal(err)
 	}
-	if err == nil {
-		err = buildLibraries()
+	var setupGroup errgroup.Group
+	setupGroup.Go(prepareInputs)
+	setupGroup.Go(installGomobile)
+	err = setupGroup.Wait()
+	if err != nil {
+		log.Fatal(err)
 	}
-	if err == nil {
+	var buildGroup errgroup.Group
+	buildGroup.Go(func() error {
+		err := buildLibraries()
+		if err != nil {
+			return err
+		}
 		err = bind()
-	}
-	if err == nil {
-		err = assemble()
-	}
-	if err == nil {
-		err = buildKernel()
-	}
+		if err != nil {
+			return err
+		}
+		return assemble()
+	})
+	buildGroup.Go(buildKernel)
+	err = buildGroup.Wait()
 	if err != nil {
 		log.Fatal(err)
 	}
 }
 
 func prepareInputs() error {
-	if err := tool.Run(exec.Command("python3", "Tools/gen_a64/generate.py")); err != nil {
-		return err
-	}
+	var group errgroup.Group
+	group.Go(func() error {
+		return tool.Run(exec.Command("python3", "Tools/gen_a64/generate.py"))
+	})
 	for _, input := range []struct {
 		artifact  artifact.Artifact
 		name      string
@@ -145,20 +187,37 @@ func prepareInputs() error {
 		{artifact.Kernel, "vmlinux", buildPath},
 		{artifact.Kernel, "host.h", buildPath + "/asm"},
 	} {
-		path := filepath.Join(input.directory, input.name)
-		if _, err := os.Stat(path); err == nil {
-			continue
-		}
-		tag, err := input.artifact.Tag()
-		if err != nil {
-			return err
-		}
-		if err := tool.Run(exec.Command("gh", "release", "download", tag, "--pattern", input.name, "--dir", input.directory)); err != nil {
-			return E.Cause(err, "missing ", path, " and download ", tag, " failed")
-		}
+		group.Go(func() error {
+			path := filepath.Join(input.directory, input.name)
+			if _, err := os.Stat(path); err == nil {
+				return nil
+			}
+			tag, err := input.artifact.Tag()
+			if err != nil {
+				return err
+			}
+			err = tool.Run(exec.Command("gh", "release", "download", tag, "--pattern", input.name, "--dir", input.directory))
+			if err != nil {
+				return E.Cause(err, "missing ", path, " and download ", tag, " failed")
+			}
+			return nil
+		})
+	}
+	err := group.Wait()
+	if err != nil {
+		return err
 	}
 	const initramfsAsm = ".section __DATA,__const\n.globl _swipterm_initramfs\n.balign 8\n_swipterm_initramfs:\n.incbin \"build/initramfs.cpio.gz\"\n.globl _swipterm_initramfs_end\n_swipterm_initramfs_end:\n"
-	return os.WriteFile(filepath.Join(buildPath, "initramfs.S"), []byte(initramfsAsm), 0o644)
+	asmPath := filepath.Join(buildPath, "initramfs.S")
+	existing, err := os.ReadFile(asmPath)
+	if err == nil && string(existing) == initramfsAsm {
+		return nil
+	}
+	err = os.MkdirAll(buildPath, 0o755)
+	if err != nil {
+		return err
+	}
+	return os.WriteFile(asmPath, []byte(initramfsAsm), 0o644)
 }
 
 func installGomobile() error {
@@ -219,79 +278,99 @@ func buildLibraries() error {
 	if os.Getenv("SWIPTERM_CPU_STATS") == "1" {
 		statistics = "-DCPU_STATS"
 	}
+	hasher := newFileHasher()
+	initramfsSum, err := hasher.sum(filepath.Join(buildPath, "initramfs.cpio.gz"))
+	if err != nil {
+		return err
+	}
 	var group errgroup.Group
 	group.SetLimit(runtime.NumCPU())
 	objects := make([][]string, len(platforms))
-	flagFiles := make([]string, len(platforms))
-	flags := make([]string, len(platforms))
+	rebuilt := make([]atomic.Bool, len(platforms))
 	for index, platform := range platforms {
 		sdkPath, err := tool.Output(exec.Command("xcrun", "--sdk", platform.sdk, "--show-sdk-path"))
 		if err != nil {
 			return err
 		}
-		base := []string{
-			"-target", platform.target, "-mcpu=" + platform.cpu, "-isysroot", sdkPath, "-O3", "-g", "-fno-common",
+		sdkVersion, err := tool.Output(exec.Command("xcrun", "--sdk", platform.sdk, "--show-sdk-version"))
+		if err != nil {
+			return err
+		}
+		portableBase := []string{
+			"-target", platform.target, "-mcpu=" + platform.cpu, "-O3", "-g", "-fno-common",
 			"-Ibuild", "-IVMM/include/CSwiptermKit", "-IVMM/deps/zstd/lib", "-IVMM/deps/zstd/lib/common", "-IVMM/deps/xz/src/liblzma/api",
 			"-DZSTD_LEGACY_SUPPORT=0", "-DXXH_NAMESPACE=swipterm_zstd_", statistics,
 		}
-		vmmFlags := append(slices.Clone(base), "-std=gnu2x", "-Wall", "-Wextra", "-Werror")
-		zstdFlags := append(slices.Clone(base), "-std=gnu11", "-w")
-		xzFlags := append(slices.Clone(base), "-std=gnu11", "-w", "-fvisibility=hidden", "-DHAVE_CONFIG_H", "-DNDEBUG",
+		vmmPortable := append(slices.Clone(portableBase), "-std=gnu2x", "-Wall", "-Wextra", "-Werror")
+		zstdPortable := append(slices.Clone(portableBase), "-std=gnu11", "-w")
+		xzPortable := append(slices.Clone(portableBase), "-std=gnu11", "-w", "-fvisibility=hidden", "-DHAVE_CONFIG_H", "-DNDEBUG",
 			"-IVMM/deps/xz", "-IVMM/deps/xz/src/common", "-IVMM/deps/xz/src/liblzma/common", "-IVMM/deps/xz/src/liblzma/check",
 			"-IVMM/deps/xz/src/liblzma/lz", "-IVMM/deps/xz/src/liblzma/rangecoder", "-IVMM/deps/xz/src/liblzma/lzma",
 			"-IVMM/deps/xz/src/liblzma/delta", "-IVMM/deps/xz/src/liblzma/simple",
 		)
-		flags[index] = strings.Join(slices.Concat(vmmFlags, zstdFlags, xzFlags), "\n")
-		flagFiles[index] = filepath.Join(buildPath, platform.sdk, "flags")
-		previous, _ := os.ReadFile(flagFiles[index])
-		rebuild := string(previous) != flags[index]
-		for _, unit := range []struct{ sources, arguments []string }{
-			{sources, vmmFlags},
-			{zstdSources, zstdFlags},
-			{xzSources, xzFlags},
+		for _, unit := range []struct{ sources, portable []string }{
+			{sources, vmmPortable},
+			{zstdSources, zstdPortable},
+			{xzSources, xzPortable},
 		} {
+			compileArgs := append(slices.Clone(unit.portable), "-isysroot", sdkPath)
+			signature := sdkVersion + "\n" + strings.Join(unit.portable, " ")
 			for _, source := range unit.sources {
 				object := filepath.Join(buildPath, platform.sdk, source+".o")
 				objects[index] = append(objects[index], object)
-				if !rebuild && upToDate(object) {
+				if objectUpToDate(object, signature, hasher) {
 					continue
 				}
+				rebuilt[index].Store(true)
 				group.Go(func() error {
 					err := os.MkdirAll(filepath.Dir(object), 0o755)
 					if err != nil {
 						return err
 					}
-					return tool.Run(exec.Command(clang, append(slices.Clone(unit.arguments), "-MMD", "-MP", "-c", source, "-o", object)...))
+					err = tool.Run(exec.Command(clang, append(slices.Clone(compileArgs), "-MMD", "-MP", "-c", source, "-o", object)...))
+					if err != nil {
+						return err
+					}
+					return writeObjectStamp(object, signature, hasher)
 				})
 			}
 		}
 		initramfsObj := filepath.Join(buildPath, platform.sdk, "initramfs.o")
+		initramfsStamp := filepath.Join(buildPath, platform.sdk, "initramfs.sha256")
+		initramfsKey := sdkVersion + ":" + platform.target + ":" + initramfsSum
 		objects[index] = append(objects[index], initramfsObj)
-		target := platform.target
-		group.Go(func() error {
-			if err := os.MkdirAll(filepath.Dir(initramfsObj), 0o755); err != nil {
-				return err
-			}
-			return tool.Run(exec.Command(clang, "-target", target, "-isysroot", sdkPath, "-c", filepath.Join(buildPath, "initramfs.S"), "-o", initramfsObj))
-		})
+		if _, err := os.Stat(initramfsObj); err != nil || readString(initramfsStamp) != initramfsKey {
+			rebuilt[index].Store(true)
+			target := platform.target
+			group.Go(func() error {
+				err := os.MkdirAll(filepath.Dir(initramfsObj), 0o755)
+				if err != nil {
+					return err
+				}
+				err = tool.Run(exec.Command(clang, "-target", target, "-isysroot", sdkPath, "-c", filepath.Join(buildPath, "initramfs.S"), "-o", initramfsObj))
+				if err != nil {
+					return err
+				}
+				return os.WriteFile(initramfsStamp, []byte(initramfsKey), 0o644)
+			})
+		}
 	}
 	err = group.Wait()
 	if err != nil {
 		return err
 	}
+	var archiveGroup errgroup.Group
 	for index, platform := range platforms {
 		library := filepath.Join(buildPath, platform.sdk, "libvmm.a")
-		os.Remove(library)
-		err = tool.Run(exec.Command(libtool, append([]string{"-static", "-no_warning_for_no_symbols", "-o", library}, objects[index]...)...))
-		if err != nil {
-			return err
+		if _, err := os.Stat(library); err == nil && !rebuilt[index].Load() {
+			continue
 		}
-		err = os.WriteFile(flagFiles[index], []byte(flags[index]), 0o644)
-		if err != nil {
-			return err
-		}
+		archiveGroup.Go(func() error {
+			os.Remove(library)
+			return tool.Run(exec.Command(libtool, append([]string{"-static", "-no_warning_for_no_symbols", "-o", library}, objects[index]...)...))
+		})
 	}
-	return nil
+	return archiveGroup.Wait()
 }
 
 func glob(patterns ...string) ([]string, error) {
@@ -306,27 +385,58 @@ func glob(patterns ...string) ([]string, error) {
 	return matches, nil
 }
 
-func upToDate(object string) bool {
-	objectInfo, err := os.Stat(object)
+func readString(path string) string {
+	data, err := os.ReadFile(path)
 	if err != nil {
-		return false
+		return ""
 	}
+	return string(data)
+}
+
+func objectDigest(object string, signature string, hasher *fileHasher) (string, bool) {
 	dependencies, err := os.ReadFile(strings.TrimSuffix(object, ".o") + ".d")
 	if err != nil {
-		return false
+		return "", false
 	}
 	rule, _, _ := strings.Cut(strings.ReplaceAll(string(dependencies), "\\\n", " "), "\n")
 	_, prerequisites, found := strings.Cut(rule, ":")
 	if !found {
+		return "", false
+	}
+	digest := sha256.New()
+	digest.Write([]byte(signature))
+	digest.Write([]byte{0})
+	for path := range strings.FieldsSeq(prerequisites) {
+		sum, err := hasher.sum(path)
+		if err != nil {
+			return "", false
+		}
+		digest.Write([]byte(path))
+		digest.Write([]byte{'='})
+		digest.Write([]byte(sum))
+		digest.Write([]byte{'\n'})
+	}
+	return hex.EncodeToString(digest.Sum(nil)), true
+}
+
+func objectUpToDate(object string, signature string, hasher *fileHasher) bool {
+	if _, err := os.Stat(object); err != nil {
 		return false
 	}
-	for path := range strings.FieldsSeq(prerequisites) {
-		info, err := os.Stat(path)
-		if err != nil || info.ModTime().After(objectInfo.ModTime()) {
-			return false
-		}
+	saved := readString(strings.TrimSuffix(object, ".o") + ".sha256")
+	if saved == "" {
+		return false
 	}
-	return true
+	current, ok := objectDigest(object, signature, hasher)
+	return ok && current == saved
+}
+
+func writeObjectStamp(object string, signature string, hasher *fileHasher) error {
+	current, ok := objectDigest(object, signature, hasher)
+	if !ok {
+		return E.New("missing dependency digest for ", object)
+	}
+	return os.WriteFile(strings.TrimSuffix(object, ".o")+".sha256", []byte(current), 0o644)
 }
 
 func bind() error {
@@ -355,28 +465,32 @@ func bind() error {
 }
 
 func assemble() error {
-	err := os.RemoveAll(slicesPath)
-	if err != nil {
-		return err
-	}
-	var frameworks []string
-	for _, platform := range platforms {
-		source := filepath.Join(gomobilePath, platform.slice, frameworkName+".framework", "Versions", "A")
-		framework, err := createFramework(frameworkName, platform, []string{
-			filepath.Join(source, frameworkName), filepath.Join(buildPath, platform.sdk, "libvmm.a"),
-		}, func(contents string) error {
-			for _, directory := range []string{"Headers", "Modules"} {
-				err := os.CopyFS(filepath.Join(contents, directory), os.DirFS(filepath.Join(source, directory)))
-				if err != nil {
-					return err
+	frameworks := make([]string, len(platforms))
+	var group errgroup.Group
+	for index, platform := range platforms {
+		group.Go(func() error {
+			source := filepath.Join(gomobilePath, platform.slice, frameworkName+".framework", "Versions", "A")
+			framework, err := createFramework(frameworkName, platform, []string{
+				filepath.Join(source, frameworkName), filepath.Join(buildPath, platform.sdk, "libvmm.a"),
+			}, func(contents string) error {
+				for _, directory := range []string{"Headers", "Modules"} {
+					err := os.CopyFS(filepath.Join(contents, directory), os.DirFS(filepath.Join(source, directory)))
+					if err != nil {
+						return err
+					}
 				}
+				return nil
+			})
+			if err != nil {
+				return err
 			}
+			frameworks[index] = framework
 			return nil
 		})
-		if err != nil {
-			return err
-		}
-		frameworks = append(frameworks, framework)
+	}
+	err := group.Wait()
+	if err != nil {
+		return err
 	}
 	return createXCFramework(frameworkName, frameworks)
 }

@@ -58,10 +58,22 @@ jobs:
         with:
           go-version-file: go.mod
 
+      - name: Cache Guest Dependencies
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cache/swipterm-guest
+            build/e2fsprogs
+          key: guest-e2fsprogs-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('internal/cmd/build_guest/build.go') }}
+          restore-keys: |
+            guest-e2fsprogs-${{ runner.os }}-${{ runner.arch }}-
+
       - name: Install Dependencies
         run: |
-          sudo apt-get update
-          sudo apt-get install -y gcc clang make xz-utils
+          if ! command -v gcc clang make xz >/dev/null; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends gcc clang make xz-utils
+          fi
 
       - name: Build Guest
         run: go run ./internal/cmd/build_guest
@@ -87,10 +99,27 @@ jobs:
         with:
           go-version-file: go.mod
 
+      - name: Cache Kernel Build
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cache/swipterm-kernel
+            ~/.cache/ccache
+          key: kernel-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('internal/cmd/build_kernel/main.go') }}
+          restore-keys: |
+            kernel-${{ runner.os }}-${{ runner.arch }}-
+
       - name: Install Dependencies
         run: |
-          sudo apt-get update
-          sudo apt-get install -y bc bison clang flex libc6-dev lld llvm make perl python3
+          missing=()
+          for cmd in bc bison clang flex ld.lld llvm-ar make perl python3 ccache; do
+            command -v "$cmd" >/dev/null || missing+=("$cmd")
+          done
+          if [ "${#missing[@]}" -gt 0 ]; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends bc bison ccache clang flex libc6-dev lld llvm make perl python3
+          fi
+          echo "/usr/lib/ccache" >> "$GITHUB_PATH"
 
       - name: Build Kernel
         run: go run ./internal/cmd/build_kernel
@@ -119,12 +148,29 @@ jobs:
         with:
           go-version-file: go.mod
 
+      - name: Cache Native Build
+        if: needs.resolve.outputs.binary-exists != 'true'
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/go/bin
+            build/macosx
+            build/iphoneos
+            build/iphonesimulator
+          key: libswipterm-${{ runner.os }}-${{ runner.arch }}-${{ needs.resolve.outputs.binary-tag }}
+          restore-keys: |
+            libswipterm-${{ runner.os }}-${{ runner.arch }}-
+
       - name: Build Binary
         if: needs.resolve.outputs.binary-exists != 'true'
         run: |
-          gh release download "$GUEST_TAG" --pattern initramfs.cpio.gz --dir build
-          gh release download "$KERNEL_TAG" --pattern vmlinux --dir build
-          gh release download "$KERNEL_TAG" --pattern host.h --dir build/asm
+          gh release download "$GUEST_TAG" --pattern initramfs.cpio.gz --dir build &
+          p1=$!
+          gh release download "$KERNEL_TAG" --pattern vmlinux --dir build &
+          p2=$!
+          gh release download "$KERNEL_TAG" --pattern host.h --dir build/asm &
+          p3=$!
+          wait "$p1" && wait "$p2" && wait "$p3"
           go run ./internal/cmd/build_libswipterm
         env:
           GUEST_TAG: ${{ needs.resolve.outputs.guest-tag }}
@@ -141,9 +187,13 @@ jobs:
 
       - name: Test Package
         run: |
-          swift build
-          xcodebuild build -quiet -scheme SwiptermKit-Package -destination 'generic/platform=iOS'
-          xcodebuild build -quiet -scheme SwiptermKit-Package -destination 'generic/platform=iOS Simulator' ARCHS=arm64
+          swift build --scratch-path build/spm &
+          p1=$!
+          xcodebuild build -quiet -derivedDataPath build/dd-ios -scheme SwiptermKit-Package -destination 'generic/platform=iOS' &
+          p2=$!
+          xcodebuild build -quiet -derivedDataPath build/dd-sim -scheme SwiptermKit-Package -destination 'generic/platform=iOS Simulator' ARCHS=arm64 &
+          p3=$!
+          wait "$p1" && wait "$p2" && wait "$p3"
 
       - name: Publish Binary
         if: needs.resolve.outputs.binary-exists != 'true'
