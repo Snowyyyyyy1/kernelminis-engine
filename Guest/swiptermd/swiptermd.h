@@ -37,8 +37,8 @@ enum {
     VIRTIO_SLOT_BOOT_COUNT = 4,
     VIRTIO_SLOT_RNG = 4,
     VIRTIO_SLOT_FS_BASE = 5,
-    VIRTIO_SLOT_FS_COUNT = 4,
-    VIRTIO_SLOT_DISK_BASE = 9,
+    VIRTIO_SLOT_FS_COUNT = 7,
+    VIRTIO_SLOT_DISK_BASE = 12,
     VIRTIO_SLOT_DISK_COUNT = 4,
 };
 
@@ -185,6 +185,7 @@ void fs_handle_write(uint32_t req_id, const uint8_t *body, uint32_t len);
 void fs_handle_mkdir(uint32_t req_id, const uint8_t *body, uint32_t len);
 void fs_handle_remove(uint32_t req_id, const uint8_t *body, uint32_t len);
 void fs_handle_mount_virtiofs(uint32_t req_id, const uint8_t *body, uint32_t len);
+void fs_handle_unmount_virtiofs(uint32_t req_id, const uint8_t *body, uint32_t len);
 void fs_unmount_all(void);
 int fs_normalize_path(const char *in, char *out, size_t cap);
 int fs_prepare_mountpoint(const char *guest_path, char norm[PATH_MAX]);

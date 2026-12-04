@@ -504,8 +504,9 @@ static inline bool swiptermd_enc_fs_mkdir_req(swiptermd_buf_w_t *w, uint32_t mod
     return !w->overflow;
 }
 
-static inline bool swiptermd_enc_fs_mount_virtiofs_req(swiptermd_buf_w_t *w, bool read_only, const char *tag,
-                                                       const char *guest_path) {
+static inline bool swiptermd_enc_fs_mount_virtiofs_req(swiptermd_buf_w_t *w, uint32_t slot, bool read_only,
+                                                       const char *tag, const char *guest_path) {
+    swiptermd_w_u32(w, slot);
     swiptermd_w_u8(w, read_only ? 1 : 0);
     swiptermd_w_str(w, tag);
     swiptermd_w_str(w, guest_path);

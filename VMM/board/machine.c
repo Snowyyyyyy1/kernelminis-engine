@@ -1694,10 +1694,12 @@ int vmm_attach_virtio_fs(vmm_machine_t *vm, const char *tag, const char *host_ro
         return -ENOSPC;
     }
 
+    errno = 0;
     virtio_dev_t *dev = virtio_fs_create(vm, chosen, tag, host_root, read_only);
     if (!dev) {
+        int err = errno ? errno : ENOMEM;
         pthread_mutex_unlock(&priv->state_lock);
-        return -ENOMEM;
+        return -err;
     }
     vm->virtio_devs[chosen] = dev;
     pthread_mutex_unlock(&priv->state_lock);

@@ -3642,6 +3642,39 @@ int swipterm_remove_file(swipterm_runtime *rt, const char *path) {
     return rc;
 }
 
+static int host_fs_error(int rc) {
+    switch (-rc) {
+    case EPERM:
+        return -LINUX_EPERM;
+    case ENOENT:
+        return -LINUX_ENOENT;
+    case EACCES:
+        return -LINUX_EACCES;
+    case EBUSY:
+        return -LINUX_EBUSY;
+    case ENOTDIR:
+        return -LINUX_ENOTDIR;
+    case EINVAL:
+        return -LINUX_EINVAL;
+    case EMFILE:
+        return -LINUX_EMFILE;
+    case ENFILE:
+        return -LINUX_ENFILE;
+    case ENOSPC:
+        return -LINUX_ENOSPC;
+    case ENAMETOOLONG:
+        return -LINUX_ENAMETOOLONG;
+    case ELOOP:
+        return -LINUX_ELOOP;
+    case ENOMEM:
+        return -LINUX_ENOMEM;
+    case EAGAIN:
+        return -LINUX_EAGAIN;
+    default:
+        return -LINUX_EIO;
+    }
+}
+
 int swipterm_mount(swipterm_runtime *rt, const char *host_path, const char *guest_path, bool read_only) {
     if (!rt || !rt->vm || !host_path || !guest_path) {
         return -LINUX_EINVAL;
@@ -3653,7 +3686,7 @@ int swipterm_mount(swipterm_runtime *rt, const char *host_path, const char *gues
     char tag[32];
     snprintf(tag, sizeof(tag), "swipfs%u", mid);
 
-    size_t req_size = 1 + rpc_str_wire_size(tag) + rpc_str_wire_size(guest_path);
+    size_t req_size = 4 + 1 + rpc_str_wire_size(tag) + rpc_str_wire_size(guest_path);
     if (req_size > SWIPTERMD_MAX_BODY_LEN) {
         return -LINUX_EINVAL;
     }
@@ -3667,11 +3700,11 @@ int swipterm_mount(swipterm_runtime *rt, const char *host_path, const char *gues
     int attach_rc = vmm_attach_virtio_fs(rt->vm, tag, host_path, read_only, &slot);
     if (attach_rc < 0) {
         free(req_buf);
-        return attach_rc;
+        return host_fs_error(attach_rc);
     }
 
     swiptermd_buf_w_t w = {.data = req_buf, .cap = req_size};
-    swiptermd_enc_fs_mount_virtiofs_req(&w, read_only, tag, guest_path);
+    swiptermd_enc_fs_mount_virtiofs_req(&w, slot, read_only, tag, guest_path);
     int rc = control_rpc_status(rt, SWIPTERMD_OP_FS_MOUNT_VIRTIOFS, req_buf, (uint32_t)w.len);
     free(req_buf);
 
@@ -3679,6 +3712,50 @@ int swipterm_mount(swipterm_runtime *rt, const char *host_path, const char *gues
         vmm_detach_virtio(rt->vm, slot);
     }
     return rc;
+}
+
+int swipterm_unmount(swipterm_runtime *rt, const char *guest_path) {
+    if (!rt || !rt->vm || !guest_path) {
+        return -LINUX_EINVAL;
+    }
+    if (!guest_has_capability(rt, SWIPTERMD_CAP_VIRTIOFS)) {
+        return -LINUX_ENODEV;
+    }
+    size_t req_size = rpc_str_wire_size(guest_path);
+    if (req_size > SWIPTERMD_MAX_BODY_LEN) {
+        return -LINUX_EINVAL;
+    }
+
+    uint8_t *req_buf = malloc(req_size);
+    if (!req_buf) {
+        return -LINUX_ENOMEM;
+    }
+    swiptermd_buf_w_t w = {.data = req_buf, .cap = req_size};
+    swiptermd_w_str(&w, guest_path);
+
+    uint8_t *reply = NULL;
+    uint32_t rlen = 0;
+    int rc = control_rpc(rt, SWIPTERMD_OP_FS_UNMOUNT_VIRTIOFS, req_buf, (uint32_t)w.len, &reply, &rlen, NULL);
+    free(req_buf);
+    if (rc < 0) {
+        return rc;
+    }
+
+    swiptermd_buf_r_t r = {.data = reply, .len = rlen};
+    int32_t status = (int32_t)swiptermd_r_u32(&r);
+    uint32_t slot = 0;
+    if (status == 0) {
+        slot = swiptermd_r_u32(&r);
+    }
+    if (r.underflow) {
+        status = -LINUX_EIO;
+    }
+    free(reply);
+
+    if (status == 0 && slot >= VMM_VIRTIO_SLOT_FS_BASE && slot < VMM_VIRTIO_SLOT_FS_BASE + VMM_VIRTIO_SLOT_FS_COUNT) {
+        vmm_detach_virtio(rt->vm, slot);
+    }
+    return status;
 }
 
 int swipterm_disk_attach(swipterm_runtime *rt, const char *root_path, bool read_only, uint32_t *disk_out) {

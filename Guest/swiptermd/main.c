@@ -816,6 +816,9 @@ static void dispatch_ctrl_frame(const swiptermd_frame_hdr_t *hdr, const uint8_t 
     case SWIPTERMD_OP_FS_MOUNT_VIRTIOFS:
         fs_handle_mount_virtiofs(hdr->req_id, body, hdr->body_len);
         break;
+    case SWIPTERMD_OP_FS_UNMOUNT_VIRTIOFS:
+        fs_handle_unmount_virtiofs(hdr->req_id, body, hdr->body_len);
+        break;
     case SWIPTERMD_OP_REGISTER_CMD:
         host_cmd_handle_register(hdr->req_id, body, hdr->body_len);
         break;

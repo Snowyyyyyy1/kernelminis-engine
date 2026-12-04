@@ -20,7 +20,7 @@ enum {
 
 typedef struct active_mount {
     char *guest_path;
-    unsigned mmio_addr;
+    uint32_t slot;
 } active_mount_t;
 
 static active_mount_t *g_mounts;
@@ -515,10 +515,12 @@ int fs_prepare_mountpoint(const char *guest_path, char norm[PATH_MAX]) {
 
 void fs_handle_mount_virtiofs(uint32_t req_id, const uint8_t *body, uint32_t len) {
     swiptermd_buf_r_t r = {.data = body, .len = len};
+    uint32_t slot = swiptermd_r_u32(&r);
     bool read_only = swiptermd_r_u8(&r) != 0;
     char tag[256];
     char guest_path[PATH_MAX];
-    if (!swiptermd_r_str_copy(&r, tag, sizeof(tag)) ||
+    if (r.underflow || slot < VIRTIO_SLOT_FS_BASE || slot >= VIRTIO_SLOT_FS_BASE + VIRTIO_SLOT_FS_COUNT ||
+        !swiptermd_r_str_copy(&r, tag, sizeof(tag)) ||
         !swiptermd_r_str_copy(&r, guest_path, sizeof(guest_path))) {
         ctrl_send_err_reply(SWIPTERMD_OP_FS_MOUNT_VIRTIOFS, req_id, -EINVAL);
         return;
@@ -531,10 +533,23 @@ void fs_handle_mount_virtiofs(uint32_t req_id, const uint8_t *body, uint32_t len
         return;
     }
 
-    unsigned bound_addr = 0;
-    for (unsigned slot = VIRTIO_SLOT_FS_BASE; slot < VIRTIO_SLOT_FS_BASE + VIRTIO_SLOT_FS_COUNT; slot++) {
-        if (virtio_mmio_bind(VIRTIO_MMIO_ADDR(slot)) > 0 && bound_addr == 0)
-            bound_addr = VIRTIO_MMIO_ADDR(slot);
+    char *dup_path = strdup(norm);
+    active_mount_t *grown = dup_path ? realloc(g_mounts, (g_mount_count + 1) * sizeof(*g_mounts)) : NULL;
+    if (!grown) {
+        free(dup_path);
+        close(fd);
+        ctrl_send_err_reply(SWIPTERMD_OP_FS_MOUNT_VIRTIOFS, req_id, -ENOMEM);
+        return;
+    }
+    g_mounts = grown;
+
+    unsigned addr = VIRTIO_MMIO_ADDR(slot);
+    int bind_rc = virtio_mmio_bind(addr);
+    if (bind_rc < 0) {
+        free(dup_path);
+        close(fd);
+        ctrl_send_err_reply(SWIPTERMD_OP_FS_MOUNT_VIRTIOFS, req_id, bind_rc);
+        return;
     }
 
     char target[32];
@@ -543,24 +558,63 @@ void fs_handle_mount_virtiofs(uint32_t req_id, const uint8_t *body, uint32_t len
     int err = mount(tag, target, "virtiofs", mflags, NULL) < 0 ? -errno : 0;
     close(fd);
     if (err < 0) {
-        if (bound_addr != 0)
-            virtio_mmio_unbind(bound_addr);
+        free(dup_path);
+        virtio_mmio_unbind(addr);
         ctrl_send_err_reply(SWIPTERMD_OP_FS_MOUNT_VIRTIOFS, req_id, err);
         return;
     }
 
-    char *dup_path = strdup(norm);
-    active_mount_t *grown = dup_path ? realloc(g_mounts, (g_mount_count + 1) * sizeof(*g_mounts)) : NULL;
-    if (grown) {
-        g_mounts = grown;
-        g_mounts[g_mount_count].guest_path = dup_path;
-        g_mounts[g_mount_count].mmio_addr = bound_addr;
-        g_mount_count++;
-    } else {
-        free(dup_path);
-    }
+    g_mounts[g_mount_count].guest_path = dup_path;
+    g_mounts[g_mount_count].slot = slot;
+    g_mount_count++;
 
     ctrl_send_err_reply(SWIPTERMD_OP_FS_MOUNT_VIRTIOFS, req_id, 0);
+}
+
+void fs_handle_unmount_virtiofs(uint32_t req_id, const uint8_t *body, uint32_t len) {
+    swiptermd_buf_r_t r = {.data = body, .len = len};
+    char guest_path[PATH_MAX];
+    char norm[PATH_MAX];
+    int err = !swiptermd_r_str_copy(&r, guest_path, sizeof(guest_path)) ? -EINVAL
+                                                                        : fs_normalize_path(guest_path, norm, sizeof(norm));
+    if (err < 0) {
+        ctrl_send_err_reply(SWIPTERMD_OP_FS_UNMOUNT_VIRTIOFS, req_id, err);
+        return;
+    }
+
+    size_t index = g_mount_count;
+    for (size_t i = 0; i < g_mount_count; i++) {
+        if (strcmp(g_mounts[i].guest_path, norm) == 0) {
+            index = i;
+            break;
+        }
+    }
+    if (index == g_mount_count) {
+        ctrl_send_err_reply(SWIPTERMD_OP_FS_UNMOUNT_VIRTIOFS, req_id, -EINVAL);
+        return;
+    }
+
+    char full[PATH_MAX];
+    if (snprintf(full, sizeof(full), "%s%s", GUEST_ROOT, norm) >= (int)sizeof(full)) {
+        ctrl_send_err_reply(SWIPTERMD_OP_FS_UNMOUNT_VIRTIOFS, req_id, -ENAMETOOLONG);
+        return;
+    }
+    if (umount2(full, 0) < 0 && errno != EINVAL && errno != ENOENT) {
+        ctrl_send_err_reply(SWIPTERMD_OP_FS_UNMOUNT_VIRTIOFS, req_id, -errno);
+        return;
+    }
+
+    uint32_t slot = g_mounts[index].slot;
+    free(g_mounts[index].guest_path);
+    g_mounts[index] = g_mounts[--g_mount_count];
+    virtio_mmio_unbind(VIRTIO_MMIO_ADDR(slot));
+
+    uint8_t out[SWIPTERMD_ERR_REPLY_SIZE + SWIPTERMD_U32_MSG_SIZE];
+    swiptermd_buf_w_t w = {.data = out, .cap = sizeof(out)};
+    swiptermd_w_u32(&w, 0);
+    swiptermd_w_u32(&w, slot);
+    ctrl_send_frame((uint16_t)(SWIPTERMD_OP_FS_UNMOUNT_VIRTIOFS | SWIPTERMD_OP_REPLY_FLAG),
+                    req_id, out, (uint32_t)w.len);
 }
 
 void fs_unmount_all(void) {
@@ -571,8 +625,7 @@ void fs_unmount_all(void) {
             umount2(full, 0) < 0)
             (void)umount2(full, MNT_DETACH);
         free(g_mounts[i].guest_path);
-        if (g_mounts[i].mmio_addr != 0)
-            virtio_mmio_unbind(g_mounts[i].mmio_addr);
+        virtio_mmio_unbind(VIRTIO_MMIO_ADDR(g_mounts[i].slot));
     }
     free(g_mounts);
     g_mounts = NULL;

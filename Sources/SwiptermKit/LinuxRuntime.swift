@@ -391,6 +391,12 @@ public final class LinuxRuntime: @unchecked Sendable {
         }
     }
 
+    public func unmount(at guestPath: String) async throws {
+        try await withActiveHandleBlocking { runtimeHandle in
+            try check(swipterm_unmount(runtimeHandle, guestPath))
+        }
+    }
+
     public func attachDisk(root: URL, readOnly: Bool) async throws -> LinuxDisk {
         try await LinuxDisk(runtime: self, root: root, readOnly: readOnly)
     }

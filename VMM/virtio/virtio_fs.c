@@ -477,6 +477,10 @@ typedef struct virtio_fs {
 
     fs_htable_t handles;
     uint64_t next_fh;
+    uid_t host_uid;
+    gid_t host_gid;
+    uint32_t guest_uid;
+    uint32_t guest_gid;
 } virtio_fs_t;
 
 static int32_t darwin_to_linux_errno(int err) {
@@ -558,7 +562,7 @@ static int linux_to_darwin_oflags(uint32_t lf) {
     return df;
 }
 
-static void fs_fill_attr(const struct stat *st, uint64_t nodeid, fuse_attr_t *attr) {
+static void fs_fill_attr(const virtio_fs_t *fs, const struct stat *st, uint64_t nodeid, fuse_attr_t *attr) {
     memset(attr, 0, sizeof(*attr));
     attr->ino = nodeid;
     attr->size = (uint64_t)st->st_size;
@@ -571,8 +575,8 @@ static void fs_fill_attr(const struct stat *st, uint64_t nodeid, fuse_attr_t *at
     attr->ctimensec = (uint32_t)st->st_ctimespec.tv_nsec;
     attr->mode = (uint32_t)st->st_mode;
     attr->nlink = (uint32_t)st->st_nlink;
-    attr->uid = (uint32_t)st->st_uid;
-    attr->gid = (uint32_t)st->st_gid;
+    attr->uid = st->st_uid == fs->host_uid ? fs->guest_uid : (uint32_t)st->st_uid;
+    attr->gid = st->st_gid == fs->host_gid ? fs->guest_gid : (uint32_t)st->st_gid;
     attr->rdev = (uint32_t)st->st_rdev;
     attr->blksize = st->st_blksize > 0 ? (uint32_t)st->st_blksize : 4096U;
 }
@@ -1202,22 +1206,23 @@ static uint32_t fs_reply(const virtio_iov_t *iov, size_t total_iov, uint64_t uni
     return (uint32_t)w;
 }
 
-static void fs_fill_entry_out(const fs_inode_t *node, const struct stat *st, fuse_entry_out_t *eo) {
+static void fs_fill_entry_out(const virtio_fs_t *fs, const fs_inode_t *node,
+                              const struct stat *st, fuse_entry_out_t *eo) {
     memset(eo, 0, sizeof(*eo));
     eo->nodeid = node->nodeid;
     eo->generation = node->generation;
     eo->entry_valid = 1;
     eo->attr_valid = 1;
-    fs_fill_attr(st, node->nodeid, &eo->attr);
+    fs_fill_attr(fs, st, node->nodeid, &eo->attr);
 }
 
-static uint32_t fs_reply_entry(const virtio_iov_t *iov, size_t total_iov, uint64_t unique,
-                               const fs_inode_t *node, const struct stat *st) {
+static uint32_t fs_reply_entry(const virtio_fs_t *fs, const virtio_iov_t *iov, size_t total_iov,
+                               uint64_t unique, const fs_inode_t *node, const struct stat *st) {
     if (!node) {
         return fs_reply(iov, total_iov, unique, -darwin_to_linux_errno(errno), NULL, 0);
     }
     fuse_entry_out_t eo;
-    fs_fill_entry_out(node, st, &eo);
+    fs_fill_entry_out(fs, node, st, &eo);
     return fs_reply(iov, total_iov, unique, 0, &eo, sizeof(eo));
 }
 
@@ -1234,6 +1239,10 @@ static uint32_t fs_handle_request(virtio_fs_t *fs, const virtio_iov_t *iov, size
     fuse_in_header_t in;
     if (virtio_iov_read(iov, total_iov, 0, &in, sizeof(in)) != sizeof(in)) {
         return 0;
+    }
+    if (in.uid >= 1000 && in.uid < 60000) {
+        fs->guest_uid = in.uid;
+        fs->guest_gid = in.gid;
     }
 
     size_t out_total = virtio_iov_total(iov, total_iov, false);
@@ -1302,7 +1311,7 @@ static uint32_t fs_handle_request(virtio_fs_t *fs, const virtio_iov_t *iov, size
         }
         struct stat st;
         fs_inode_t *child = fs_lookup_or_insert(fs, parent, name, &st);
-        return fs_reply_entry(iov, total_iov, in.unique, child, &st);
+        return fs_reply_entry(fs, iov, total_iov, in.unique, child, &st);
     }
 
     case FUSE_GETATTR: {
@@ -1324,7 +1333,7 @@ static uint32_t fs_handle_request(virtio_fs_t *fs, const virtio_iov_t *iov, size
             return fs_reply(iov, total_iov, in.unique, -darwin_to_linux_errno(errno), NULL, 0);
         }
         fuse_attr_out_t resp = { .attr_valid = 1 };
-        fs_fill_attr(&st, in.nodeid, &resp.attr);
+        fs_fill_attr(fs, &st, in.nodeid, &resp.attr);
         return fs_reply(iov, total_iov, in.unique, 0, &resp, sizeof(resp));
     }
 
@@ -1405,8 +1414,12 @@ static uint32_t fs_handle_request(virtio_fs_t *fs, const virtio_iov_t *iov, size
             }
         }
         if (req.valid & (FATTR_UID | FATTR_GID)) {
-            uid_t uid = (req.valid & FATTR_UID) ? (uid_t)req.uid : (uid_t)-1;
-            gid_t gid = (req.valid & FATTR_GID) ? (gid_t)req.gid : (gid_t)-1;
+            uid_t uid = (req.valid & FATTR_UID)
+                ? (req.uid == fs->guest_uid ? fs->host_uid : (uid_t)req.uid)
+                : (uid_t)-1;
+            gid_t gid = (req.valid & FATTR_GID)
+                ? (req.gid == fs->guest_gid ? fs->host_gid : (gid_t)req.gid)
+                : (gid_t)-1;
             if (fchown(fd, uid, gid) < 0 && errno != EPERM) {
                 return fs_reply(iov, total_iov, in.unique, -darwin_to_linux_errno(errno), NULL, 0);
             }
@@ -1417,7 +1430,7 @@ static uint32_t fs_handle_request(virtio_fs_t *fs, const virtio_iov_t *iov, size
             return fs_reply(iov, total_iov, in.unique, -darwin_to_linux_errno(errno), NULL, 0);
         }
         fuse_attr_out_t resp = { .attr_valid = 1 };
-        fs_fill_attr(&st, in.nodeid, &resp.attr);
+        fs_fill_attr(fs, &st, in.nodeid, &resp.attr);
         return fs_reply(iov, total_iov, in.unique, 0, &resp, sizeof(resp));
     }
 
@@ -1471,7 +1484,7 @@ static uint32_t fs_handle_request(virtio_fs_t *fs, const virtio_iov_t *iov, size
         }
         struct stat st;
         fs_inode_t *child = fs_lookup_or_insert(fs, parent, name, &st);
-        return fs_reply_entry(iov, total_iov, in.unique, child, &st);
+        return fs_reply_entry(fs, iov, total_iov, in.unique, child, &st);
     }
 
     case FUSE_MKNOD: {
@@ -1524,7 +1537,7 @@ static uint32_t fs_handle_request(virtio_fs_t *fs, const virtio_iov_t *iov, size
         }
         struct stat st;
         fs_inode_t *child = fs_lookup_or_insert(fs, parent, name, &st);
-        return fs_reply_entry(iov, total_iov, in.unique, child, &st);
+        return fs_reply_entry(fs, iov, total_iov, in.unique, child, &st);
     }
 
     case FUSE_MKDIR: {
@@ -1550,7 +1563,7 @@ static uint32_t fs_handle_request(virtio_fs_t *fs, const virtio_iov_t *iov, size
         }
         struct stat st;
         fs_inode_t *child = fs_lookup_or_insert(fs, parent, name, &st);
-        return fs_reply_entry(iov, total_iov, in.unique, child, &st);
+        return fs_reply_entry(fs, iov, total_iov, in.unique, child, &st);
     }
 
     case FUSE_UNLINK:
@@ -1692,7 +1705,7 @@ static uint32_t fs_handle_request(virtio_fs_t *fs, const virtio_iov_t *iov, size
         if (child) {
             fs_inode_move(fs, child, newdir, newname, true);
         }
-        return fs_reply_entry(iov, total_iov, in.unique, child, &st);
+        return fs_reply_entry(fs, iov, total_iov, in.unique, child, &st);
     }
 
     case FUSE_OPEN: {
@@ -1771,7 +1784,7 @@ static uint32_t fs_handle_request(virtio_fs_t *fs, const virtio_iov_t *iov, size
             fuse_entry_out_t entry;
             fuse_open_out_t open;
         } resp;
-        fs_fill_entry_out(child, &st, &resp.entry);
+        fs_fill_entry_out(fs, child, &st, &resp.entry);
         resp.open = (fuse_open_out_t){ .fh = h->fh };
         return fs_reply(iov, total_iov, in.unique, 0, &resp, sizeof(resp));
     }
@@ -1955,7 +1968,7 @@ static uint32_t fs_handle_request(virtio_fs_t *fs, const virtio_iov_t *iov, size
                     struct stat st;
                     fs_inode_t *child = fs_lookup_or_insert(fs, dir_node, e->name, &st);
                     if (child) {
-                        fs_fill_entry_out(child, &st, &dp.entry_out);
+                        fs_fill_entry_out(fs, child, &st, &dp.entry_out);
                         dp.dirent.ino = child->nodeid;
                         dp.dirent.type = (uint32_t)((st.st_mode & S_IFMT) >> 12);
                     }
@@ -2291,6 +2304,7 @@ static const virtio_dev_ops_t virtio_fs_ops = {
 virtio_dev_t *virtio_fs_create(vmm_machine_t *vm, uint32_t slot,
                                const char *tag, const char *host_root, bool read_only) {
     if (tag[0] == '\0') {
+        errno = EINVAL;
         return NULL;
     }
     int root_fd = open(host_root, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
@@ -2299,13 +2313,16 @@ virtio_dev_t *virtio_fs_create(vmm_machine_t *vm, uint32_t slot,
     }
     struct stat st;
     if (fstat(root_fd, &st) < 0) {
+        int err = errno;
         close(root_fd);
+        errno = err;
         return NULL;
     }
 
     virtio_fs_t *fs = calloc(1, sizeof(*fs));
     if (!fs) {
         close(root_fd);
+        errno = ENOMEM;
         return NULL;
     }
     fs->root = malloc(sizeof(*fs->root));
@@ -2313,6 +2330,7 @@ virtio_dev_t *virtio_fs_create(vmm_machine_t *vm, uint32_t slot,
         !fs_htable_init(&fs->handles)) {
         virtio_fs_free(fs);
         close(root_fd);
+        errno = ENOMEM;
         return NULL;
     }
     *fs->root = (fs_inode_t){
@@ -2323,6 +2341,10 @@ virtio_dev_t *virtio_fs_create(vmm_machine_t *vm, uint32_t slot,
         .fd = root_fd,
     };
     fs->read_only = read_only;
+    fs->host_uid = geteuid();
+    fs->host_gid = getegid();
+    fs->guest_uid = 1000;
+    fs->guest_gid = 1000;
     size_t tag_len = strnlen(tag, VIRTIO_FS_TAG_LEN);
     memcpy(fs->config.tag, tag, tag_len);
     fs->config.num_request_queues = 1;
@@ -2337,11 +2359,14 @@ virtio_dev_t *virtio_fs_create(vmm_machine_t *vm, uint32_t slot,
         virtio_worker_destroy(&fs->worker);
         virtio_fs_free(fs);
         close(root_fd);
+        errno = ENOMEM;
         return NULL;
     }
     fs->dev = dev;
-    if (virtio_worker_start(&fs->worker) != 0) {
+    int start_rc = virtio_worker_start(&fs->worker);
+    if (start_rc != 0) {
         virtio_dev_destroy(dev);
+        errno = start_rc > 0 ? start_rc : EAGAIN;
         return NULL;
     }
     return dev;
