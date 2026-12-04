@@ -2116,18 +2116,26 @@ static size_t default_ram_size(void) {
     const uint64_t step = 16ULL << 20;
     const uint64_t min_size = 256ULL << 20;
     const uint64_t host_reserve = cpu_host_profile()->host_reserve + cpu_jit_footprint();
+    uint64_t memsize = 0;
+    size_t len = sizeof(memsize);
+    (void)sysctlbyname("hw.memsize", &memsize, &len, NULL, 0);
     task_vm_info_data_t info = {0};
     mach_msg_type_number_t count = TASK_VM_INFO_COUNT;
     (void)task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&info, &count);
     uint64_t target;
-    // limit_bytes_remaining is 0 when the kernel enforces no footprint limit on this process.
+    // limit_bytes_remaining is 0 on macOS, and exceeds hw.memsize on iOS when the Jetsam limit is raised via memorystatus_control.
     if (info.limit_bytes_remaining > 0) {
-        uint64_t limit = (info.phys_footprint + info.limit_bytes_remaining + step / 2) & ~(step - 1);
-        target = limit > host_reserve ? limit - host_reserve : 0;
+        if (memsize > 0 && info.limit_bytes_remaining >= memsize) {
+            target = memsize & ~(step - 1);
+        } else {
+            uint64_t limit = (info.phys_footprint + info.limit_bytes_remaining + step / 2) & ~(step - 1);
+            if (memsize > 0 && limit > memsize) {
+                target = memsize & ~(step - 1);
+            } else {
+                target = limit > host_reserve ? limit - host_reserve : 0;
+            }
+        }
     } else {
-        uint64_t memsize = 0;
-        size_t len = sizeof(memsize);
-        (void)sysctlbyname("hw.memsize", &memsize, &len, NULL, 0);
         target = (memsize / 2) & ~(step - 1);
     }
     return (size_t)(target < min_size ? min_size : target);
