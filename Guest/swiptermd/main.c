@@ -825,6 +825,9 @@ static void dispatch_ctrl_frame(const swiptermd_frame_hdr_t *hdr, const uint8_t 
     case SWIPTERMD_OP_CMD_FINISH:
         host_cmd_handle_finish(body, hdr->body_len);
         break;
+    case SWIPTERMD_OP_CMD_RAW_TTY:
+        host_cmd_handle_raw_tty(hdr->req_id, body, hdr->body_len);
+        break;
     case SWIPTERMD_OP_REGISTER_DEVICE:
         cuse_handle_register_device(hdr->req_id, body, hdr->body_len);
         break;

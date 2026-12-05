@@ -66,6 +66,10 @@ final class RuntimeCallbacks: Sendable {
             command_abort: { context in
                 Unmanaged<InvocationBox>.fromOpaque(context!).takeUnretainedValue().task.cancel()
             },
+            command_resize: { context, columns, rows in
+                Unmanaged<InvocationBox>.fromOpaque(context!).takeUnretainedValue()
+                    .resizes.yield(LinuxTerminal.Size(columns: columns, rows: rows))
+            },
             command_release: { context in
                 Unmanaged<InvocationBox>.fromOpaque(context!).release()
             },

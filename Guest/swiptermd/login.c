@@ -172,7 +172,8 @@ static bool ensure_runtime_dir(const login_account_t *account, char *path, size_
     return ok;
 }
 
-static int exec_account_shell(const char *user, const login_account_t *account, char **env, size_t count) {
+static int exec_account_shell(const char *user, const login_account_t *account, const char *working_dir,
+                              const char *command, char **env, size_t count) {
     gid_t groups[LOGIN_GROUPS_MAX];
     size_t ngroups = account_groups(user, account->gid, groups, LOGIN_GROUPS_MAX);
     if (isatty(STDIN_FILENO) && fchown(STDIN_FILENO, account->uid, account->gid) < 0)
@@ -181,6 +182,11 @@ static int exec_account_shell(const char *user, const login_account_t *account, 
         return -errno;
     if (chdir(account->home) < 0 && chdir("/") < 0)
         return -errno;
+    if (working_dir && strcmp(working_dir, "~") != 0) {
+        const char *path = strncmp(working_dir, "~/", 2) == 0 ? working_dir + 2 : working_dir;
+        if (path[0] != '\0' && chdir(path) < 0)
+            return -errno;
+    }
     static char shell_env[PATH_MAX + 8];
     static char path_env[sizeof(TRUSTED_PATH) + sizeof(g_daemon.host_cmd_dir) + 8];
     if (snprintf(shell_env, sizeof(shell_env), "SHELL=%s", account->shell) >= (int)sizeof(shell_env) ||
@@ -193,7 +199,7 @@ static int exec_account_shell(const char *user, const login_account_t *account, 
     char argv0[NAME_MAX + 2];
     if (snprintf(argv0, sizeof(argv0), "-%s", strrchr(account->shell, '/') + 1) >= (int)sizeof(argv0))
         return -ENAMETOOLONG;
-    char *const argv[] = {argv0, NULL};
+    char *const argv[] = {argv0, command ? "-c" : NULL, (char *)command, NULL};
     execve(account->shell, argv, env);
     return -errno;
 }
@@ -212,7 +218,7 @@ static int identity_environment(const char *user, const login_account_t *account
     return 0;
 }
 
-int login_exec(const char *user, char *const envp[], bool managed) {
+int login_exec(const char *user, const char *working_dir, const char *command, char *const envp[], bool managed) {
     static login_account_t account;
     int rc = read_account(user, &account);
     if (rc < 0)
@@ -224,9 +230,12 @@ int login_exec(const char *user, char *const envp[], bool managed) {
     rc = identity_environment(user, &account, env, &count);
     if (rc < 0)
         return rc;
-    if (ensure_runtime_dir(&account, runtime_dir, sizeof(runtime_dir)) && managed &&
+    bool custom = working_dir || command;
+    if ((managed || custom) && ensure_runtime_dir(&account, runtime_dir, sizeof(runtime_dir)) &&
         snprintf(runtime_env, sizeof(runtime_env), "XDG_RUNTIME_DIR=%s", runtime_dir) < (int)sizeof(runtime_env))
         env[count++] = runtime_env;
+    if (custom)
+        return exec_account_shell(user, &account, working_dir, command, env, count);
     static char path_env[] = "PATH=" TRUSTED_PATH;
     env[count] = path_env;
     env[count + 1] = NULL;
@@ -236,7 +245,7 @@ int login_exec(const char *user, char *const envp[], bool managed) {
         if (errno != ENOENT && errno != ENOTDIR)
             return -errno;
     }
-    return managed ? exec_account_shell(user, &account, env, count) : -ENOENT;
+    return managed ? exec_account_shell(user, &account, NULL, NULL, env, count) : -ENOENT;
 }
 
 int shell_exec(const char *user, char *const envp[]) {
@@ -254,7 +263,7 @@ int shell_exec(const char *user, char *const envp[]) {
         return rc;
     static char container_env[] = "container=lxc";
     env[count++] = container_env;
-    return exec_account_shell(user, &account, env, count);
+    return exec_account_shell(user, &account, NULL, NULL, env, count);
 }
 
 bool login_available(void) {

@@ -137,7 +137,7 @@ void notify_close(void);
 int notify_signals_level(void);
 
 bool login_name_valid(const char *name);
-int login_exec(const char *user, char *const envp[], bool managed);
+int login_exec(const char *user, const char *working_dir, const char *command, char *const envp[], bool managed);
 int shell_exec(const char *user, char *const envp[]);
 bool login_available(void);
 int sessions_anchor_main(void);
@@ -218,6 +218,7 @@ void host_cmd_cuse_shutdown(void);
 void host_cmd_handle_register(uint32_t req_id, const uint8_t *body, uint32_t len);
 void host_cmd_handle_finish(const uint8_t *body, uint32_t len);
 void host_cmd_handle_start_reply(uint32_t req_id, const uint8_t *body, uint32_t len);
+void host_cmd_handle_raw_tty(uint32_t req_id, const uint8_t *body, uint32_t len);
 
 bool cuse_available(void);
 void cuse_handle_register_device(uint32_t req_id, const uint8_t *body, uint32_t len);

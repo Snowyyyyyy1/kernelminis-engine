@@ -18,6 +18,7 @@ public struct LinuxError: RawRepresentable, Hashable, Sendable, LocalizedError {
     static let ENOMEM = LinuxError(rawValue: 12)
     public static let EBUSY = LinuxError(rawValue: 16)
     public static let ENODEV = LinuxError(rawValue: 19)
+    static let ENOTTY = LinuxError(rawValue: 25)
     public static let ENOSPC = LinuxError(rawValue: 28)
     public static let EPIPE = LinuxError(rawValue: 32)
     public static let ENOTEMPTY = LinuxError(rawValue: 39)

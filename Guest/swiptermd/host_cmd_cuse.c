@@ -8,11 +8,13 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/ioctl.h>
 #include <sys/random.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/sysmacros.h>
 #include <sys/uio.h>
+#include <termios.h>
 #include <unistd.h>
 
 #define CMD_BUF_CAP 32768
@@ -36,6 +38,8 @@ typedef struct cmd_invocation {
     uint32_t invocation_id;
     uint32_t start_req_id;
     int stub_fd;
+    int raw_tty_fd;
+    struct termios saved_termios;
     ev_node_t stub_ev;
     cmd_chan_t chans[3];
     bool finish_received;
@@ -221,12 +225,21 @@ static void on_cmd_chan_event(ev_node_t *node, uint32_t events) {
     }
 }
 
+static void cmd_restore_tty(cmd_invocation_t *inv) {
+    if (inv->raw_tty_fd >= 0) {
+        (void)tcsetattr(inv->raw_tty_fd, TCSANOW, &inv->saved_termios);
+        close(inv->raw_tty_fd);
+        inv->raw_tty_fd = -1;
+    }
+}
+
 static void cmd_check_done(cmd_invocation_t *inv) {
     if (!inv->finish_received)
         return;
     if (!inv->chans[1].eof || !inv->chans[2].eof)
         return;
 
+    cmd_restore_tty(inv);
     stub_ctl_msg_t msg = {
         .type = STUB_MSG_EXIT,
         .value = inv->exit_status,
@@ -245,6 +258,7 @@ static void cmd_invocation_destroy(cmd_invocation_t *inv) {
         }
         pp = &(*pp)->next;
     }
+    cmd_restore_tty(inv);
     ev_del(&inv->stub_ev);
     if (inv->stub_fd >= 0) {
         close(inv->stub_fd);
@@ -268,6 +282,14 @@ static void on_stub_event(ev_node_t *node, uint32_t events) {
         ssize_t n = read(inv->stub_fd, &msg, sizeof(msg));
         if (n == (ssize_t)sizeof(msg) && msg.type == STUB_MSG_WINCH) {
             proc_bridge_resize(inv->invocation_id);
+            if (inv->raw_tty_fd >= 0) {
+                struct winsize ws;
+                if (ioctl(inv->raw_tty_fd, TIOCGWINSZ, &ws) == 0) {
+                    uint8_t resize_msg[SWIPTERMD_PTY_RESIZE_REQ_SIZE];
+                    swiptermd_enc_pty_resize(resize_msg, inv->invocation_id, ws.ws_col, ws.ws_row);
+                    ctrl_send_frame(SWIPTERMD_OP_CMD_RESIZE, 0, resize_msg, sizeof(resize_msg));
+                }
+            }
             return;
         }
         if (n == (ssize_t)sizeof(msg) && msg.type == STUB_MSG_CANCEL) {
@@ -394,6 +416,7 @@ static void cmd_start(int cfd, const int guest_fds[3], const uint8_t *payload, u
     inv->invocation_id = inv_id;
     inv->start_req_id = ctrl_alloc_req_id();
     inv->stub_fd = cfd;
+    inv->raw_tty_fd = -1;
     ev_add(&inv->stub_ev, cfd, EPOLLIN, on_stub_event, inv);
 
     for (int i = 0; i < 3; i++) {
@@ -723,6 +746,50 @@ void host_cmd_handle_finish(const uint8_t *body, uint32_t len) {
             return;
         }
     }
+}
+
+static int cmd_enable_raw_tty(cmd_invocation_t *inv) {
+    if (inv->raw_tty_fd >= 0)
+        return 0;
+    if (!isatty(inv->chans[0].guest_fd) || !isatty(inv->chans[1].guest_fd))
+        return -ENOTTY;
+    int tty_fd = fcntl(inv->chans[0].guest_fd, F_DUPFD_CLOEXEC, 0);
+    if (tty_fd < 0)
+        return -errno;
+    if (tcgetattr(tty_fd, &inv->saved_termios) < 0) {
+        int err = -errno;
+        close(tty_fd);
+        return err;
+    }
+    struct termios raw = inv->saved_termios;
+    cfmakeraw(&raw);
+    if (tcsetattr(tty_fd, TCSANOW, &raw) < 0) {
+        int err = -errno;
+        close(tty_fd);
+        return err;
+    }
+    inv->raw_tty_fd = tty_fd;
+    return 0;
+}
+
+void host_cmd_handle_raw_tty(uint32_t req_id, const uint8_t *body, uint32_t len) {
+    uint32_t inv_id;
+    int err = -EINVAL;
+    struct winsize ws = {0};
+    if (swiptermd_dec_u32(body, len, &inv_id)) {
+        err = -ESRCH;
+        for (cmd_invocation_t *inv = g_invocations; inv; inv = inv->next) {
+            if (inv->invocation_id == inv_id && !inv->finish_received) {
+                err = cmd_enable_raw_tty(inv);
+                if (err == 0)
+                    (void)ioctl(inv->raw_tty_fd, TIOCGWINSZ, &ws);
+                break;
+            }
+        }
+    }
+    uint8_t reply[SWIPTERMD_CMD_RAW_TTY_REPLY_SIZE];
+    swiptermd_enc_cmd_raw_tty_reply(reply, err, ws.ws_col, ws.ws_row);
+    ctrl_send_frame(SWIPTERMD_OP_CMD_RAW_TTY | SWIPTERMD_OP_REPLY_FLAG, req_id, reply, sizeof(reply));
 }
 
 static void cuse_write_reply(int cuse_fd, uint64_t unique, int32_t error,
@@ -1064,6 +1131,7 @@ void host_cmd_cuse_shutdown(void) {
     while (g_cmd_requests)
         cmd_request_destroy(g_cmd_requests);
     for (cmd_invocation_t *inv = g_invocations; inv; inv = inv->next) {
+        cmd_restore_tty(inv);
         ev_del(&inv->stub_ev);
         if (inv->stub_fd >= 0) {
             close(inv->stub_fd);

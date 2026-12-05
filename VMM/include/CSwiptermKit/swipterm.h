@@ -76,6 +76,7 @@ typedef struct {
                            size_t argc, const char *const *argv, const char *const *envp,
                            const char *working_directory, int input_fd, int output_fd, int error_fd);
     void (*command_abort)(void *context);
+    void (*command_resize)(void *context, unsigned short columns, unsigned short rows);
     void (*command_release)(void *context);
     void *(*device_open)(void *context, int flags, int *error_out);
     ssize_t (*device_read)(void *file, void *buffer, size_t length);
@@ -149,6 +150,8 @@ int swipterm_spawn(swipterm_runtime *runtime, const swipterm_spawn_options *opti
 typedef struct {
     swipterm_terminal *terminal;
     const char *user;
+    const char *working_directory;
+    const char *command;
     const char *const *envp;
     void *context;
 } swipterm_login_options;
@@ -182,6 +185,7 @@ int swipterm_disk_mount(swipterm_runtime *runtime, uint32_t disk, const char *gu
 int swipterm_disk_unmount(swipterm_runtime *runtime, uint32_t disk, const char *guest_path);
 
 int swipterm_register_command(swipterm_runtime *runtime, const char *name, void *context);
+int swipterm_invocation_raw_tty(swipterm_invocation *invocation, unsigned short *columns_out, unsigned short *rows_out);
 void swipterm_invocation_finish(swipterm_invocation *invocation, int status);
 void swipterm_invocation_release(swipterm_invocation *invocation);
 

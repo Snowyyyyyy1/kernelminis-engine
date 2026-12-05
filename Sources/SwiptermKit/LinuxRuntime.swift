@@ -339,9 +339,18 @@ public final class LinuxRuntime: @unchecked Sendable {
     public func login(
         user: String,
         on terminal: LinuxTerminal,
+        workingDirectory: String? = nil,
+        command: String? = nil,
         environment: [String: String]
     ) async throws -> LinuxProcess {
-        try await LinuxProcess(runtime: self, loginAs: user, on: terminal, environment: environment)
+        try await LinuxProcess(
+            runtime: self,
+            loginAs: user,
+            on: terminal,
+            workingDirectory: workingDirectory,
+            command: command,
+            environment: environment
+        )
     }
 
     public func makeTerminal(size: LinuxTerminal.Size) throws(LinuxError) -> LinuxTerminal {

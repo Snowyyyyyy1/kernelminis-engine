@@ -1770,6 +1770,35 @@ static void handle_guest_frame(swipterm_runtime *rt, const swiptermd_frame_hdr_t
         }
         break;
     }
+    case SWIPTERMD_OP_CMD_RESIZE: {
+        uint32_t inv_id = 0;
+        uint16_t cols = 0;
+        uint16_t rows = 0;
+        bool ok = swiptermd_dec_pty_resize(body, hdr->body_len, &inv_id, &cols, &rows);
+        free(body);
+        if (!ok) {
+            break;
+        }
+        swipterm_invocation *inv = NULL;
+        void *swift_ctx = NULL;
+        pthread_mutex_lock(&rt->state_lock);
+        for (swipterm_invocation *cur = rt->invocations; cur != NULL; cur = cur->next) {
+            if (cur->inv_id == inv_id) {
+                inv = cur;
+                swift_ctx = cur->swift_context;
+                atomic_fetch_add(&inv->refcount, 1);
+                break;
+            }
+        }
+        pthread_mutex_unlock(&rt->state_lock);
+        if (inv) {
+            if (swift_ctx && rt->callbacks.command_resize) {
+                rt->callbacks.command_resize(swift_ctx, cols, rows);
+            }
+            swipterm_invocation_release(inv);
+        }
+        break;
+    }
     case SWIPTERMD_OP_MIRROR_UPDATE: {
         swiptermd_buf_r_t r = {.data = body, .len = hdr->body_len};
         uint32_t count = swiptermd_r_u32(&r);
@@ -3211,8 +3240,11 @@ int swipterm_login(swipterm_runtime *rt, const swipterm_login_options *options, 
     }
 
     const char *user = options->user ? options->user : "root";
+    const char *working_directory = options->working_directory ? options->working_directory : "";
+    const char *command = options->command ? options->command : "";
     uint32_t envc = rpc_cstr_list_count(options->envp);
-    size_t req_size = 4 + 4 + rpc_str_wire_size(user) + rpc_strv_wire_size(options->envp, envc);
+    size_t req_size = 4 + 4 + rpc_str_wire_size(user) + rpc_str_wire_size(working_directory) +
+                      rpc_str_wire_size(command) + rpc_strv_wire_size(options->envp, envc);
     if (req_size > SWIPTERMD_MAX_BODY_LEN) {
         return -LINUX_EINVAL;
     }
@@ -3224,7 +3256,8 @@ int swipterm_login(swipterm_runtime *rt, const swipterm_login_options *options, 
     if (rc == 0) {
         uint32_t proc_id = atomic_fetch_add(&rt->next_proc_id, 1) + 1;
         swiptermd_buf_w_t w = {.data = req_buf, .cap = req_size};
-        swiptermd_enc_login_req(&w, proc_id, options->terminal->pty_id, user, options->envp, envc);
+        swiptermd_enc_login_req(&w, proc_id, options->terminal->pty_id, user, working_directory, command,
+                                options->envp, envc);
         rc = launch_process(rt, SWIPTERMD_OP_LOGIN, proc_id, options->terminal, options->context,
                             req_buf, (uint32_t)w.len, process_out);
     }
@@ -3910,6 +3943,36 @@ int swipterm_register_command(swipterm_runtime *rt, const char *name, void *cont
         free(entry);
     }
     return rc;
+}
+
+int swipterm_invocation_raw_tty(swipterm_invocation *inv, unsigned short *columns_out, unsigned short *rows_out) {
+    if (!inv || !columns_out || !rows_out) {
+        return -LINUX_EINVAL;
+    }
+    swipterm_runtime *rt = enter_child_runtime(&inv->rt_lock, &inv->rt);
+    if (!rt) {
+        return -LINUX_ESRCH;
+    }
+    uint8_t msg[SWIPTERMD_U32_MSG_SIZE];
+    swiptermd_put_be32(msg, inv->inv_id);
+    uint8_t *reply = NULL;
+    uint32_t rlen = 0;
+    int rc = control_rpc(rt, SWIPTERMD_OP_CMD_RAW_TTY, msg, sizeof(msg), &reply, &rlen, NULL);
+    worker_leave(rt);
+    if (rc < 0) {
+        return rc;
+    }
+    int32_t status = 0;
+    uint16_t cols = 0;
+    uint16_t rows = 0;
+    if (!swiptermd_dec_cmd_raw_tty_reply(reply, rlen, &status, &cols, &rows)) {
+        status = -LINUX_EIO;
+    } else if (status == 0) {
+        *columns_out = cols;
+        *rows_out = rows;
+    }
+    free(reply);
+    return status;
 }
 
 void swipterm_invocation_finish(swipterm_invocation *inv, int status) {

@@ -8,7 +8,7 @@ private func setNonBlocking(_ fileDescriptor: Int32) {
     _ = fcntl(fileDescriptor, F_SETFL, fcntl(fileDescriptor, F_GETFL) | O_NONBLOCK)
 }
 
-final class LinuxPipeReader: @unchecked Sendable {
+public final class LinuxPipeReader: @unchecked Sendable {
     private let fileDescriptor: Int32
     private let queue = DispatchQueue(label: "SwiptermKit.LinuxPipeReader")
     private let events: DispatchEventSource
@@ -16,7 +16,7 @@ final class LinuxPipeReader: @unchecked Sendable {
     private var ended = false
     private var closed = false
 
-    init(fileDescriptor: Int32) {
+    public init(fileDescriptor: Int32) {
         self.fileDescriptor = fileDescriptor
         setNonBlocking(fileDescriptor)
         let source = DispatchSource.makeReadSource(fileDescriptor: fileDescriptor, queue: queue)
@@ -35,7 +35,7 @@ final class LinuxPipeReader: @unchecked Sendable {
         }
     }
 
-    func read() async throws -> Data? {
+    public func read() async throws -> Data? {
         let request = IORequest<Data?>()
         return try await request.submit(on: queue) {
             self.requests.append(request)
@@ -45,7 +45,7 @@ final class LinuxPipeReader: @unchecked Sendable {
         }
     }
 
-    func close() {
+    public func close() {
         queue.async {
             guard !self.closed else { return }
             self.closed = true
@@ -92,7 +92,7 @@ public final class LinuxPipeWriter: @unchecked Sendable {
     private var written = 0
     private var closed = false
 
-    init(fileDescriptor: Int32) {
+    public init(fileDescriptor: Int32) {
         self.fileDescriptor = fileDescriptor
         setNonBlocking(fileDescriptor)
         let source = DispatchSource.makeWriteSource(fileDescriptor: fileDescriptor, queue: queue)
@@ -124,7 +124,7 @@ public final class LinuxPipeWriter: @unchecked Sendable {
         }
     }
 
-    func close() {
+    public func close() {
         queue.async {
             guard !self.closed else { return }
             self.closed = true

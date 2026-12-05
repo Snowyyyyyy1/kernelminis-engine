@@ -22,6 +22,7 @@ enum {
     SWIPTERMD_PTY_RESIZE_REQ_SIZE = 8,
     SWIPTERMD_CMD_CANCEL_SIZE = 8,
     SWIPTERMD_CMD_FINISH_SIZE = 8,
+    SWIPTERMD_CMD_RAW_TTY_REPLY_SIZE = 8,
     SWIPTERMD_DEV_OPEN_REQ_SIZE = 8,
     SWIPTERMD_DEV_OPEN_REPLY_SIZE = 12,
     SWIPTERMD_DEV_READ_REQ_SIZE = 16,
@@ -313,10 +314,13 @@ static inline bool swiptermd_dec_u32(const uint8_t *in, size_t len, uint32_t *va
 }
 
 static inline bool swiptermd_enc_login_req(swiptermd_buf_w_t *w, uint32_t process_id, uint32_t pty_id,
-                                           const char *user, const char *const *envp, uint32_t envc) {
+                                           const char *user, const char *working_directory,
+                                           const char *command, const char *const *envp, uint32_t envc) {
     swiptermd_w_u32(w, process_id);
     swiptermd_w_u32(w, pty_id);
     swiptermd_w_str(w, user);
+    swiptermd_w_str(w, working_directory);
+    swiptermd_w_str(w, command);
     swiptermd_w_strv(w, envp, envc);
     return !w->overflow;
 }
@@ -542,6 +546,24 @@ static inline bool swiptermd_dec_cmd_finish(const uint8_t *in, size_t len,
     swiptermd_buf_r_t r = {.data = in, .len = len};
     *invocation_id = swiptermd_r_u32(&r);
     *status = (int32_t)swiptermd_r_u32(&r);
+    return !r.underflow;
+}
+
+static inline size_t swiptermd_enc_cmd_raw_tty_reply(uint8_t out[SWIPTERMD_CMD_RAW_TTY_REPLY_SIZE],
+                                                     int32_t err, uint16_t cols, uint16_t rows) {
+    swiptermd_buf_w_t w = {.data = out, .cap = SWIPTERMD_CMD_RAW_TTY_REPLY_SIZE};
+    swiptermd_w_u32(&w, (uint32_t)err);
+    swiptermd_w_u16(&w, cols);
+    swiptermd_w_u16(&w, rows);
+    return w.len;
+}
+
+static inline bool swiptermd_dec_cmd_raw_tty_reply(const uint8_t *in, size_t len,
+                                                   int32_t *err, uint16_t *cols, uint16_t *rows) {
+    swiptermd_buf_r_t r = {.data = in, .len = len};
+    *err = (int32_t)swiptermd_r_u32(&r);
+    *cols = swiptermd_r_u16(&r);
+    *rows = swiptermd_r_u16(&r);
     return !r.underflow;
 }
 

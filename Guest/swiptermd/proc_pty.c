@@ -649,6 +649,8 @@ typedef struct launch_spec {
     const char *path;
     const char *cwd;
     const char *user;
+    const char *login_dir;
+    const char *login_command;
     char *const *argv;
     char *const *envp;
     void (*exit_handler)(int status);
@@ -737,7 +739,8 @@ static void launch_payload_exec(const launch_spec_t *spec, const int child_pipe_
         child_exit_error(err_fd, -errno);
         break;
     case LAUNCH_LOGIN:
-        child_exit_error(err_fd, login_exec(spec->user, spec->envp, g_daemon.init_mode == SWIPTERMD_INIT_MANAGED));
+        child_exit_error(err_fd, login_exec(spec->user, spec->login_dir, spec->login_command, spec->envp,
+                                            g_daemon.init_mode == SWIPTERMD_INIT_MANAGED));
         break;
     case LAUNCH_SHELL:
         child_exit_error(err_fd, shell_exec(spec->user, spec->envp));
@@ -1092,17 +1095,27 @@ void proc_handle_login(uint32_t req_id, const uint8_t *body, uint32_t len) {
         spec.stdio_pty_id[i] = pty_id;
     }
     char user[LOGIN_USER_CAP];
-    bool user_ok = swiptermd_r_str_copy(&r, user, sizeof(user)) && login_name_valid(user);
-    char **envp = user_ok ? strv_decode(&r) : NULL;
+    char working_dir[PATH_MAX];
+    char *command = NULL;
+    char **envp = NULL;
+    if (swiptermd_r_str_copy(&r, user, sizeof(user)) && login_name_valid(user) &&
+        swiptermd_r_str_copy(&r, working_dir, sizeof(working_dir))) {
+        swiptermd_slice_t command_slice = swiptermd_r_bytes(&r);
+        command = r.underflow ? NULL : strndup((const char *)command_slice.ptr, command_slice.len);
+        envp = command ? strv_decode(&r) : NULL;
+    }
     int err = -EINVAL;
     if (envp && spec.process_id != 0) {
         spec.user = user;
+        spec.login_dir = working_dir[0] ? working_dir : NULL;
+        spec.login_command = command[0] ? command : NULL;
         spec.envp = envp;
         launch_target_t target;
         err = container_target(&target);
         if (err == 0)
             err = launch(&spec, &target);
     }
+    free(command);
     strv_free(envp);
     send_spawn_reply(SWIPTERMD_OP_LOGIN, req_id, err);
 }

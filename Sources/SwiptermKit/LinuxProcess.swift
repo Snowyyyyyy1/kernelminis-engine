@@ -155,6 +155,8 @@ public final class LinuxProcess: @unchecked Sendable {
         runtime: LinuxRuntime,
         loginAs user: String,
         on terminal: LinuxTerminal,
+        workingDirectory: String?,
+        command: String?,
         environment: [String: String]
     ) async throws {
         let environment = environment.sorted { $0.key < $1.key }.map { "\($0.key)=\($0.value)" }
@@ -163,13 +165,19 @@ public final class LinuxProcess: @unchecked Sendable {
             var handle: OpaquePointer?
             let code = withCStringArray(environment) { envp in
                 user.withCString { user in
-                    var options = swipterm_login_options(
-                        terminal: terminalHandle.value,
-                        user: user,
-                        envp: envp,
-                        context: context.value
-                    )
-                    return swipterm_login(runtimeHandle, &options, &handle)
+                    withOptionalCString(workingDirectory) { workingDirectory in
+                        withOptionalCString(command) { command in
+                            var options = swipterm_login_options(
+                                terminal: terminalHandle.value,
+                                user: user,
+                                working_directory: workingDirectory,
+                                command: command,
+                                envp: envp,
+                                context: context.value
+                            )
+                            return swipterm_login(runtimeHandle, &options, &handle)
+                        }
+                    }
                 }
             }
             try check(code)
