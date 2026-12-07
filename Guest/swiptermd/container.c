@@ -13,6 +13,7 @@
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/sysmacros.h>
+#include <sys/utsname.h>
 #include <unistd.h>
 
 #define CGROUP_ROOT "/sys/fs/cgroup"
@@ -22,6 +23,7 @@
 #define CGROUP_PLAIN_SESSIONS CGROUP_MACHINE "/swipterm-sessions"
 #define SESSIONS_UNIT "swipterm-sessions.service"
 #define SYSTEMD_CONTROL GUEST_ROOT "/run/systemd/system.control"
+#define KERNEL_MODULES "/swipterm/lib/modules"
 #define STRINGIFY_VALUE(value) #value
 #define STRINGIFY(value) STRINGIFY_VALUE(value)
 
@@ -31,6 +33,9 @@ static int g_device_map = -1;
 static int g_sessions_dir = -1;
 static char g_sessions_group[PATH_MAX];
 static int g_bind_events = -1;
+static char g_modules_target[PATH_MAX];
+static bool g_modules_base_created;
+static bool g_modules_target_created;
 
 typedef struct device_key {
     uint32_t type;
@@ -303,6 +308,51 @@ static int make_device(const char *path, mode_t mode, unsigned major_number, uns
     return mknod(path, mode, makedev(major_number, minor_number)) < 0 ? -errno : 0;
 }
 
+int sysfs_devnum(const char *path, dev_t *devnum) {
+    FILE *f = fopen(path, "re");
+    if (!f)
+        return -errno;
+    unsigned major_number;
+    unsigned minor_number;
+    bool ok = fscanf(f, "%u:%u", &major_number, &minor_number) == 2;
+    fclose(f);
+    if (!ok)
+        return -EINVAL;
+    *devnum = makedev(major_number, minor_number);
+    return 0;
+}
+
+int dev_block_node(const char *node) {
+    if (access(node, F_OK) == 0)
+        return 0;
+    char path[PATH_MAX];
+    if (snprintf(path, sizeof(path), "/sys/class/block/%s/dev", strrchr(node, '/') + 1) >= (int)sizeof(path))
+        return -ENAMETOOLONG;
+    dev_t devnum;
+    int rc = sysfs_devnum(path, &devnum);
+    if (rc < 0)
+        return rc;
+    return mknod(node, S_IFBLK | 0600, devnum) < 0 && errno != EEXIST ? -errno : 0;
+}
+
+void dev_populate_static(void) {
+    static const struct {
+        const char *path;
+        mode_t mode;
+        unsigned major_number;
+        unsigned minor_number;
+    } nodes[] = {
+        {"/dev/console", S_IFCHR | 0600, 5, 1},
+        {"/dev/hwrng", S_IFCHR | 0600, 10, 183},
+        {"/dev/cuse", S_IFCHR | 0600, 10, 203},
+    };
+    int rc = dev_populate("/dev");
+    for (size_t i = 0; i < sizeof(nodes) / sizeof(nodes[0]) && rc == 0; i++)
+        rc = make_device(nodes[i].path, nodes[i].mode, nodes[i].major_number, nodes[i].minor_number);
+    if (rc < 0)
+        boot_err_log("populate /dev", rc);
+}
+
 int dev_populate(const char *dev) {
     static const struct {
         const char *name;
@@ -380,6 +430,12 @@ static int assemble_dev(void) {
     return 0;
 }
 
+static int mount_optional_sysfs(const char *type, const char *path) {
+    if (mount(type, path, type, api_mount_flags | MS_RDONLY, NULL) < 0 && errno != ENOENT && errno != ENODEV)
+        return -errno;
+    return 0;
+}
+
 static int assemble_sys(void) {
     int rc = network_enter_guest();
     if (rc < 0)
@@ -388,10 +444,10 @@ static int assemble_sys(void) {
     network_leave_guest();
     if (rc < 0)
         return rc;
-    if (mount("securityfs", GUEST_ROOT "/sys/kernel/security", "securityfs", api_mount_flags | MS_RDONLY, NULL) < 0 ||
-        mount("fusectl", GUEST_ROOT "/sys/fs/fuse/connections", "fusectl", api_mount_flags | MS_RDONLY, NULL) < 0)
-        return -errno;
-    return 0;
+    rc = mount_optional_sysfs("securityfs", GUEST_ROOT "/sys/kernel/security");
+    if (rc < 0)
+        return rc;
+    return mount_optional_sysfs("fusectl", GUEST_ROOT "/sys/fs/fuse/connections");
 }
 
 static int assemble_run(void) {
@@ -464,6 +520,73 @@ static int assemble_run(void) {
     return 0;
 }
 
+static int mount_kernel_modules(const char *source, const char *release, int base_parent, int *base, int *target) {
+    g_modules_base_created = mkdirat(base_parent, "modules", 0755) == 0;
+    if (!g_modules_base_created && errno != EEXIST)
+        return -errno;
+    *base = fs_open_at_root(g_daemon.root_fd, "lib/modules", O_PATH | O_DIRECTORY, 0);
+    if (*base < 0)
+        return *base;
+    g_modules_target_created = mkdirat(*base, release, 0755) == 0;
+    if (!g_modules_target_created && errno != EEXIST)
+        return -errno;
+    char guest_path[PATH_MAX];
+    snprintf(guest_path, sizeof(guest_path), "lib/modules/%s", release);
+    *target = fs_open_at_root(g_daemon.root_fd, guest_path, O_PATH | O_DIRECTORY, 0);
+    if (*target < 0)
+        return *target;
+    char fd_path[32];
+    snprintf(fd_path, sizeof(fd_path), "/proc/self/fd/%d", *target);
+    ssize_t n = readlink(fd_path, g_modules_target, sizeof(g_modules_target) - 1);
+    if (n < 0)
+        return -errno;
+    g_modules_target[n] = '\0';
+    return mount(source, fd_path, NULL, MS_BIND, NULL) < 0 ? -errno : 0;
+}
+
+static void assemble_kernel_modules(void) {
+    struct utsname name;
+    (void)uname(&name);
+    char source[PATH_MAX];
+    snprintf(source, sizeof(source), KERNEL_MODULES "/%s", name.release);
+    if (access(source, F_OK) < 0)
+        return;
+    int base_parent = fs_open_at_root(g_daemon.root_fd, "lib", O_PATH | O_DIRECTORY, 0);
+    if (base_parent == -ENOENT)
+        return;
+    int base = -1;
+    int target = -1;
+    int rc = base_parent < 0 ? base_parent : mount_kernel_modules(source, name.release, base_parent, &base, &target);
+    if (rc < 0) {
+        boot_err_log("mount kernel modules", rc);
+        if (g_modules_target_created)
+            (void)unlinkat(base, name.release, AT_REMOVEDIR);
+        if (g_modules_base_created)
+            (void)unlinkat(base_parent, "modules", AT_REMOVEDIR);
+        g_modules_target[0] = '\0';
+    }
+    if (target >= 0)
+        close(target);
+    if (base >= 0)
+        close(base);
+    if (base_parent >= 0)
+        close(base_parent);
+}
+
+void container_teardown(void) {
+    if (g_modules_target[0] == '\0')
+        return;
+    if (umount2(g_modules_target, 0) < 0)
+        (void)umount2(g_modules_target, MNT_DETACH);
+    if (g_modules_target_created)
+        (void)rmdir(g_modules_target);
+    if (g_modules_base_created) {
+        *strrchr(g_modules_target, '/') = '\0';
+        (void)rmdir(g_modules_target);
+    }
+    g_modules_target[0] = '\0';
+}
+
 int container_assemble(void) {
     static const struct {
         const char *path;
@@ -486,6 +609,8 @@ int container_assemble(void) {
         rc = -errno;
     if (rc == 0)
         rc = assemble_run();
+    if (rc == 0)
+        assemble_kernel_modules();
     return rc;
 }
 

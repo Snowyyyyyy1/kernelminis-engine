@@ -70,12 +70,14 @@ typedef struct daemon_state {
     bool shutdown_requested;
     bool reboot_requested;
     uint32_t ready_mask;
+    bool container_page_compat;
     pid_t container_init_pid;
     int container_pid_ns_fd;
     int container_mnt_ns_fd;
     int container_uts_ns_fd;
     int container_ipc_ns_fd;
     int container_cgroup_ns_fd;
+    int container_root_fd;
 } daemon_state_t;
 
 extern daemon_state_t g_daemon;
@@ -119,10 +121,14 @@ int guest_socket(int family, int type, int protocol);
 int cgroup_setup(void);
 int sock_addr_bind_events(void);
 int container_assemble(void);
+void container_teardown(void);
 int container_enter(bool disk);
 int disk_procs_fd(void);
 int container_mount_api(void);
 int dev_populate(const char *dev);
+void dev_populate_static(void);
+int dev_block_node(const char *node);
+int sysfs_devnum(const char *path, dev_t *devnum);
 void cgroup_enable_controllers(int dir_fd);
 bool cgroup_membership(const char *proc_cgroup, char *group, size_t cap);
 int sessions_procs_fd(void);
@@ -152,8 +158,11 @@ bool ns_init_executable(char *name, size_t cap);
 bool ns_init_is_systemd(void);
 _Noreturn void managed_init_main(void);
 
-int readiness_start(void);
+void readiness_start(void);
 void readiness_stop(void);
+
+bool page_compat_root(int root_fd);
+void page_compat_force(void);
 
 typedef struct launch_target {
     int net_ns_fd;
@@ -163,6 +172,7 @@ typedef struct launch_target {
     int pid_ns_fd;
     int cgroup_ns_fd;
     int procs_fd;
+    bool page_compat;
 } launch_target_t;
 
 typedef struct disk_sandbox disk_sandbox_t;
@@ -189,8 +199,10 @@ void fs_handle_unmount_virtiofs(uint32_t req_id, const uint8_t *body, uint32_t l
 void fs_unmount_all(void);
 int fs_normalize_path(const char *in, char *out, size_t cap);
 int fs_prepare_mountpoint(const char *guest_path, char norm[PATH_MAX]);
+int fs_container_root(void);
+int fs_open_at_root(int root_fd, const char *rel, uint64_t flags, uint64_t mode);
 int fs_open_in_root(const char *rel, uint64_t flags, uint64_t mode);
-char *fs_read_root_file(const char *rel, struct stat *st);
+char *fs_read_root_file(int root_fd, const char *rel, struct stat *st);
 int fs_open_parent(const char *guest_path, char *name_out, size_t name_cap);
 int fs_write_file_jailed(const char *guest_path, const uint8_t *data, size_t len, uint32_t mode, bool sync);
 int fs_mkdir_p_jailed(const char *guest_path, uint32_t mode);

@@ -600,7 +600,8 @@ static void export_path(const char *guest_dir) {
                        "[ -n \"${WAYLAND_DISPLAY:-}\" ] || WAYLAND_DISPLAY=" GUEST_WAYLAND_SOCKET "\n"
                        "export PATH WAYLAND_DISPLAY\n",
                        guest_dir, guest_dir);
-    (void)fs_write_file_jailed(PROFILE_HOOK, (const uint8_t *)script, (size_t)len, 0644, false);
+    // ALT's /etc/profile only sources executable files from /etc/profile.d.
+    (void)fs_write_file_jailed(PROFILE_HOOK, (const uint8_t *)script, (size_t)len, 0755, false);
     len = snprintf(script, sizeof(script),
                    "contains -- '%s' $PATH; or set -gx PATH $PATH '%s'\n"
                    "set -q WAYLAND_DISPLAY; or set -gx WAYLAND_DISPLAY '" GUEST_WAYLAND_SOCKET "'\n",
@@ -1074,12 +1075,10 @@ void cuse_handle_register_device(uint32_t req_id, const uint8_t *body, uint32_t 
     }
     dev->cuse_fd = cuse_fd;
     dev->parent_fd = -1;
-    char devtmp_path[PATH_MAX];
-    snprintf(devtmp_path, sizeof(devtmp_path), "/dev/%s", devname);
-    struct stat st;
-    int err = stat(devtmp_path, &st) < 0 ? -errno : 0;
-    if (err == 0 && !S_ISCHR(st.st_mode))
-        err = -ENODEV;
+    char sysfs_path[PATH_MAX];
+    snprintf(sysfs_path, sizeof(sysfs_path), "/sys/class/cuse/%s/dev", devname);
+    dev_t rdev;
+    int err = sysfs_devnum(sysfs_path, &rdev);
     if (err == 0) {
         dev->parent_fd = fs_open_parent(path, dev->leaf, sizeof(dev->leaf));
         if (dev->parent_fd < 0)
@@ -1088,28 +1087,28 @@ void cuse_handle_register_device(uint32_t req_id, const uint8_t *body, uint32_t 
     bool permitted = false;
     bool created = false;
     if (err == 0) {
-        err = device_permit(major(st.st_rdev), minor(st.st_rdev));
+        err = device_permit(major(rdev), minor(rdev));
         permitted = err == 0;
     }
     if (err == 0) {
         struct stat stale;
         if (fstatat(dev->parent_fd, dev->leaf, &stale, AT_SYMLINK_NOFOLLOW) == 0 && S_ISCHR(stale.st_mode))
             (void)unlinkat(dev->parent_fd, dev->leaf, 0);
-        err = mknodat(dev->parent_fd, dev->leaf, S_IFCHR | 0666, st.st_rdev) < 0 ? -errno : 0;
+        err = mknodat(dev->parent_fd, dev->leaf, S_IFCHR | 0666, rdev) < 0 ? -errno : 0;
         created = err == 0;
     }
     if (err == 0)
         err = set_nonblock(cuse_fd, true);
     if (err == 0) {
         dev->device_id = device_id;
-        dev->rdev = st.st_rdev;
+        dev->rdev = rdev;
         err = ev_add(&dev->ev, cuse_fd, EPOLLIN, on_cuse_event, dev);
     }
     if (err < 0) {
         if (created)
             (void)unlinkat(dev->parent_fd, dev->leaf, 0);
         if (permitted)
-            device_revoke(major(st.st_rdev), minor(st.st_rdev));
+            device_revoke(major(rdev), minor(rdev));
         if (dev->parent_fd >= 0)
             close(dev->parent_fd);
         close(cuse_fd);

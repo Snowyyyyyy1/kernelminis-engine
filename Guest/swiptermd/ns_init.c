@@ -81,7 +81,7 @@ static int ttys_open(void) {
 
 static void apply_lxc_template(const char *guest_path) {
     struct stat st;
-    char *text = fs_read_root_file(guest_path + 1, &st);
+    char *text = fs_read_root_file(fs_container_root(), guest_path + 1, &st);
     if (!text)
         return;
     size_t n = (size_t)st.st_size;
@@ -136,7 +136,7 @@ static void ensure_hosts_entry(void) {
     if (name[0] == '\0')
         return;
     struct stat st;
-    char *text = fs_read_root_file("etc/hosts", &st);
+    char *text = fs_read_root_file(fs_container_root(), "etc/hosts", &st);
     if (!text)
         return;
     size_t len = (size_t)st.st_size;
@@ -463,6 +463,8 @@ static int container_init_entry(void *arg) {
     if (setenv("container", "lxc", 1) < 0 || setenv("NOTIFY_SOCKET", GUEST_NOTIFY_SOCKET, 1) < 0)
         child_exit_error(a->err_wr, -errno);
     umask(0022);
+    if (g_daemon.container_page_compat)
+        page_compat_force();
     execve(a->path, a->argv, environ);
     child_exit_error(a->err_wr, -errno);
 }
@@ -477,7 +479,7 @@ static void close_pipe_end(int *fd) {
 void ns_close_namespaces(void) {
     int *fds[] = {
         &g_daemon.container_pid_ns_fd, &g_daemon.container_mnt_ns_fd, &g_daemon.container_uts_ns_fd,
-        &g_daemon.container_ipc_ns_fd, &g_daemon.container_cgroup_ns_fd,
+        &g_daemon.container_ipc_ns_fd, &g_daemon.container_cgroup_ns_fd, &g_daemon.container_root_fd,
     };
     for (size_t i = 0; i < sizeof(fds) / sizeof(fds[0]); i++) {
         if (*fds[i] >= 0) {
@@ -582,6 +584,7 @@ void ns_handle_start_init(uint32_t req_id, const uint8_t *body, uint32_t len) {
 
     pid_t pid = -1;
     if (rc == 0) {
+        g_daemon.container_page_compat = page_compat_root(g_daemon.root_fd);
         init_child_args_t args = {
             .mode = mode,
             .hostname = g_daemon.hostname,
@@ -611,6 +614,9 @@ void ns_handle_start_init(uint32_t req_id, const uint8_t *body, uint32_t len) {
             g_daemon.container_uts_ns_fd = namespace_open(pid, "uts");
             g_daemon.container_ipc_ns_fd = namespace_open(pid, "ipc");
             g_daemon.container_cgroup_ns_fd = namespace_open(pid, "cgroup");
+            char root[64];
+            snprintf(root, sizeof(root), "/proc/%d/root", (int)pid);
+            g_daemon.container_root_fd = open(root, O_PATH | O_DIRECTORY | O_CLOEXEC);
         }
         uint8_t go = 1;
         (void)write_all_blocking(go_pipe[1], &go, 1);
@@ -618,7 +624,7 @@ void ns_handle_start_init(uint32_t req_id, const uint8_t *body, uint32_t len) {
             rc = child_err;
         } else if (g_daemon.container_pid_ns_fd < 0 || g_daemon.container_mnt_ns_fd < 0 ||
                    g_daemon.container_uts_ns_fd < 0 || g_daemon.container_ipc_ns_fd < 0 ||
-                   g_daemon.container_cgroup_ns_fd < 0) {
+                   g_daemon.container_cgroup_ns_fd < 0 || g_daemon.container_root_fd < 0) {
             rc = -ESRCH;
             kill(pid, SIGKILL);
         }
@@ -651,11 +657,7 @@ void ns_handle_start_init(uint32_t req_id, const uint8_t *body, uint32_t len) {
         ready_announce(SWIPTERMD_READY_SYSTEM);
         return;
     }
-    if (!ns_init_is_systemd() && login_available())
-        ready_announce(SWIPTERMD_READY_LOGIN);
-    rc = readiness_start();
-    if (rc < 0)
-        boot_err_log("arm the readiness probe", rc);
+    readiness_start();
 }
 
 bool ns_init_executable(char *name, size_t cap) {

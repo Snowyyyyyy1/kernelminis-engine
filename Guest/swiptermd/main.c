@@ -39,6 +39,7 @@ daemon_state_t g_daemon = {
     .container_uts_ns_fd = -1,
     .container_ipc_ns_fd = -1,
     .container_cgroup_ns_fd = -1,
+    .container_root_fd = -1,
 };
 
 #define BOOT_MODULES_LIST "/swipterm/modules.load"
@@ -387,7 +388,9 @@ static void setup_initramfs_mounts(void) {
 
     (void)mount("proc", "/proc", "proc", MS_NOSUID | MS_NODEV | MS_NOEXEC, NULL);
     (void)mount("sysfs", "/sys", "sysfs", MS_NOSUID | MS_NODEV | MS_NOEXEC, NULL);
-    (void)mount("devtmpfs", "/dev", "devtmpfs", MS_NOSUID, "mode=0755");
+    if (mount("devtmpfs", "/dev", "devtmpfs", MS_NOSUID, "mode=0755") < 0 &&
+        mount("tmpfs", "/dev", "tmpfs", MS_NOSUID, "mode=0755") == 0)
+        dev_populate_static();
     ensure_dir("/dev/pts", 0755);
     ensure_dir("/dev/shm", 01777);
     (void)mount("devpts", "/dev/pts", "devpts", MS_NOSUID | MS_NOEXEC, "gid=5,mode=0620,ptmxmode=0666");
@@ -714,6 +717,7 @@ static void finish(void) {
         g_daemon.root_fd = -1;
     }
     fs_unmount_all();
+    container_teardown();
     storage_teardown();
     if (g_daemon.ctrl_fd >= 0) {
         ctrl_send_frame(SWIPTERMD_OP_STOPPED, 0, NULL, 0);

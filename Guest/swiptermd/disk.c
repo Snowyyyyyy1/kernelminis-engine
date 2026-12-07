@@ -33,6 +33,8 @@ typedef struct disk {
     bool read_only;
     bool mounted;
     bool busy;
+    bool page_compat_probed;
+    bool page_compat;
     unsigned sandboxes;
     char node[32];
     char base[32];
@@ -121,7 +123,9 @@ static int block_node(unsigned mmio_addr, char *node, size_t cap) {
     rc = first_entry(path, "", name, sizeof(name));
     if (rc < 0)
         return rc;
-    return snprintf(node, cap, "/dev/%s", name) < (int)cap ? 0 : -ENAMETOOLONG;
+    if (snprintf(node, cap, "/dev/%s", name) >= (int)cap)
+        return -ENAMETOOLONG;
+    return dev_block_node(node);
 }
 
 static int release_device(const char *node) {
@@ -395,6 +399,54 @@ static bool sandbox_deny_services(void) {
     return placeholder;
 }
 
+static void sandbox_mkdir_p(const char *path) {
+    char buf[PATH_MAX];
+    if (snprintf(buf, sizeof(buf), "%s", path) >= (int)sizeof(buf))
+        return;
+    for (char *slash = strchr(buf + 1, '/');; slash = strchr(slash + 1, '/')) {
+        if (slash)
+            *slash = '\0';
+        (void)mkdir(buf, 0755);
+        if (!slash)
+            return;
+        *slash = '/';
+    }
+}
+
+// Exposes a host command endpoint from the running container read-only at the same path inside the sandbox.
+static void sandbox_share_host(int guest_root, const char *path) {
+    struct open_how how = {.flags = O_PATH | O_NOFOLLOW | O_CLOEXEC, .resolve = RESOLVE_IN_ROOT};
+    int src = (int)syscall(SYS_openat2, guest_root, path + 1, &how, sizeof(how));
+    if (src < 0)
+        return;
+    struct stat st;
+    bool ready = fstat(src, &st) == 0 && (S_ISDIR(st.st_mode) || S_ISSOCK(st.st_mode));
+    if (ready && S_ISDIR(st.st_mode)) {
+        sandbox_mkdir_p(path);
+    } else if (ready) {
+        int fd = open(path, O_WRONLY | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0644);
+        ready = fd >= 0;
+        if (ready)
+            close(fd);
+    }
+    char source[32];
+    snprintf(source, sizeof(source), "/proc/self/fd/%d", src);
+    if (ready && mount(source, path, NULL, MS_BIND, NULL) == 0)
+        (void)mount(NULL, path, NULL, MS_REMOUNT | MS_BIND | MS_RDONLY | MS_NOSUID | MS_NODEV, NULL);
+    close(src);
+}
+
+static void sandbox_host_commands(int old_root) {
+    if (g_daemon.host_cmd_dir[0] != '/')
+        return;
+    int guest_root = openat(old_root, OLD_GUEST_ROOT, O_PATH | O_DIRECTORY | O_CLOEXEC);
+    if (guest_root < 0)
+        return;
+    sandbox_share_host(guest_root, g_daemon.host_cmd_dir);
+    sandbox_share_host(guest_root, GUEST_CLIPBOARD_SOCKET);
+    close(guest_root);
+}
+
 static int sandbox_assemble(const sandbox_args_t *args) {
     if (args->hostname[0] != '\0' && sethostname(args->hostname, strlen(args->hostname)) < 0)
         return -errno;
@@ -408,6 +460,7 @@ static int sandbox_assemble(const sandbox_args_t *args) {
     rc = sandbox_mount_api();
     if (rc < 0)
         return rc;
+    sandbox_host_commands(old_root);
     if (fchdir(old_root) < 0 || mount(OLD_GUEST_ROOT "/dev/pts", "/dev/pts", NULL, MS_BIND, NULL) < 0)
         return -errno;
     static const char *const stale[] = {OLD_GUEST_ROOT, "run", "dev", "sys", "proc"};
@@ -470,6 +523,13 @@ int disk_sandbox_open(uint32_t disk_id, const char *hostname, launch_target_t *t
         return -ENODEV;
     if (disk->busy)
         return -EBUSY;
+    if (!disk->page_compat_probed) {
+        int root = open(disk->base, O_PATH | O_DIRECTORY | O_CLOEXEC);
+        disk->page_compat = root >= 0 && page_compat_root(root);
+        disk->page_compat_probed = true;
+        if (root >= 0)
+            close(root);
+    }
     disk_sandbox_t *sandbox = calloc(1, sizeof(*sandbox));
     uint8_t *stack = malloc(SANDBOX_STACK_SIZE);
     int ready_pipe[2] = {-1, -1};
@@ -507,6 +567,7 @@ int disk_sandbox_open(uint32_t disk_id, const char *hostname, launch_target_t *t
         .pid_ns_fd = namespace_open(pid, "pid"),
         .cgroup_ns_fd = namespace_open(pid, "cgroup"),
         .procs_fd = disk_procs_fd(),
+        .page_compat = disk->page_compat,
     };
     if (result < 0 || target->net_ns_fd < 0 || target->ipc_ns_fd < 0 || target->uts_ns_fd < 0 ||
         target->mnt_ns_fd < 0 || target->pid_ns_fd < 0 || target->cgroup_ns_fd < 0 || target->procs_fd < 0) {

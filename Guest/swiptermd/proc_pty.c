@@ -798,6 +798,8 @@ static void launch_helper(const launch_spec_t *spec, const launch_target_t *targ
         close(cgroup_ns_fd);
         for (size_t i = 0; i < sizeof(ns_fds) / sizeof(ns_fds[0]); i++)
             close(ns_fds[i]);
+        if (target->page_compat)
+            page_compat_force();
         launch_payload_exec(spec, child_pipe_fds, pts_nums, primary_pts, err_pipe[1]);
         _exit(127);
     }
@@ -846,6 +848,7 @@ static int container_target(launch_target_t *target) {
         .pid_ns_fd = fcntl(g_daemon.container_pid_ns_fd, F_DUPFD_CLOEXEC, 0),
         .cgroup_ns_fd = fcntl(g_daemon.container_cgroup_ns_fd, F_DUPFD_CLOEXEC, 0),
         .procs_fd = sessions_procs_fd(),
+        .page_compat = g_daemon.container_page_compat,
     };
     if (target->procs_fd < 0) {
         int err = target->procs_fd;

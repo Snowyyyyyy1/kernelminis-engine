@@ -175,7 +175,10 @@ static int prepare_root(void) {
 }
 
 int storage_mount_root(void) {
-    int rc = prepare_root();
+    int rc = dev_block_node(ROOT_DEVICE);
+    if (rc < 0)
+        return rc;
+    rc = prepare_root();
     if (rc < 0)
         return rc;
     if (mount(ROOT_DEVICE, GUEST_ROOT, "ext4", MS_NOATIME, "discard") < 0 &&

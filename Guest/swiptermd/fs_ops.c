@@ -26,20 +26,28 @@ typedef struct active_mount {
 static active_mount_t *g_mounts;
 static size_t g_mount_count;
 
-int fs_open_in_root(const char *rel, uint64_t flags, uint64_t mode) {
+int fs_open_at_root(int root_fd, const char *rel, uint64_t flags, uint64_t mode) {
     struct open_how how;
     memset(&how, 0, sizeof(how));
     how.flags = flags | O_CLOEXEC;
     how.mode = mode;
     how.resolve = RESOLVE_IN_ROOT;
-    long fd = syscall(SYS_openat2, g_daemon.root_fd, rel, &how, sizeof(how));
+    long fd = syscall(SYS_openat2, root_fd, rel, &how, sizeof(how));
     if (fd < 0)
         return -errno;
     return (int)fd;
 }
 
-char *fs_read_root_file(const char *rel, struct stat *st) {
-    int fd = fs_open_in_root(rel, O_RDONLY | O_NOFOLLOW, 0);
+int fs_container_root(void) {
+    return g_daemon.container_root_fd >= 0 ? g_daemon.container_root_fd : g_daemon.root_fd;
+}
+
+int fs_open_in_root(const char *rel, uint64_t flags, uint64_t mode) {
+    return fs_open_at_root(fs_container_root(), rel, flags, mode);
+}
+
+char *fs_read_root_file(int root_fd, const char *rel, struct stat *st) {
+    int fd = fs_open_at_root(root_fd, rel, O_RDONLY | O_NOFOLLOW, 0);
     if (fd < 0)
         return NULL;
     char *data = NULL;
@@ -143,7 +151,7 @@ static int split_parent_name(const char *guest_path, char *parent_out, size_t pc
     return 0;
 }
 
-int fs_mkdir_p_jailed(const char *guest_path, uint32_t mode) {
+static int mkdir_p_at(int root_fd, const char *guest_path, uint32_t mode) {
     char norm[PATH_MAX];
     int err = fs_normalize_path(guest_path, norm, sizeof(norm));
     if (err < 0)
@@ -151,7 +159,7 @@ int fs_mkdir_p_jailed(const char *guest_path, uint32_t mode) {
     if (strcmp(norm, "/") == 0)
         return 0;
 
-    int cur_fd = fs_open_in_root(".", O_PATH | O_DIRECTORY, 0);
+    int cur_fd = fs_open_at_root(root_fd, ".", O_PATH | O_DIRECTORY, 0);
     if (cur_fd < 0)
         return cur_fd;
 
@@ -192,6 +200,10 @@ int fs_mkdir_p_jailed(const char *guest_path, uint32_t mode) {
 
     close(cur_fd);
     return 0;
+}
+
+int fs_mkdir_p_jailed(const char *guest_path, uint32_t mode) {
+    return mkdir_p_at(fs_container_root(), guest_path, mode);
 }
 
 int fs_open_parent(const char *guest_path, char *name_out, size_t name_cap) {
@@ -459,8 +471,8 @@ void fs_handle_remove(uint32_t req_id, const uint8_t *body, uint32_t len) {
     ctrl_send_err_reply(SWIPTERMD_OP_FS_REMOVE, req_id, err);
 }
 
-static int check_dir_empty(const char *guest_path) {
-    int dfd = fs_open_in_root(to_rel_path(guest_path), O_RDONLY | O_DIRECTORY, 0);
+static int check_dir_empty(int root_fd, const char *guest_path) {
+    int dfd = fs_open_at_root(root_fd, to_rel_path(guest_path), O_RDONLY | O_DIRECTORY, 0);
     if (dfd < 0)
         return dfd;
     DIR *dir = fdopendir(dfd);
@@ -492,10 +504,10 @@ int fs_prepare_mountpoint(const char *guest_path, char norm[PATH_MAX]) {
             return -EBUSY;
     }
 
-    int fd = fs_open_in_root(to_rel_path(norm), O_PATH, 0);
+    int fd = fs_open_at_root(g_daemon.root_fd, to_rel_path(norm), O_PATH, 0);
     if (fd == -ENOENT) {
-        err = fs_mkdir_p_jailed(norm, 0755);
-        return err < 0 ? err : fs_open_in_root(to_rel_path(norm), O_PATH | O_DIRECTORY, 0);
+        err = mkdir_p_at(g_daemon.root_fd, norm, 0755);
+        return err < 0 ? err : fs_open_at_root(g_daemon.root_fd, to_rel_path(norm), O_PATH | O_DIRECTORY, 0);
     }
     if (fd < 0)
         return fd;
@@ -505,7 +517,7 @@ int fs_prepare_mountpoint(const char *guest_path, char norm[PATH_MAX]) {
     else if (!S_ISDIR(st.st_mode))
         err = -ENOTDIR;
     else
-        err = check_dir_empty(norm);
+        err = check_dir_empty(g_daemon.root_fd, norm);
     if (err < 0) {
         close(fd);
         return err;
