@@ -253,6 +253,14 @@ void virtio_mmio_write(virtio_dev_t *dev, uint32_t offset, uint32_t size, uint64
         if (features_ok && dev->ops->set_features) {
             dev->ops->set_features(dev, dev->driver_features);
         }
+        if ((v & VIRTIO_STATUS_DRIVER_OK) && !(prev_status & VIRTIO_STATUS_DRIVER_OK)) {
+            // Linux 5.15.y virtio-rng kicks its only pending request before DRIVER_OK and never kicks it again.
+            for (uint32_t i = 0; i < dev->num_queues; i++) {
+                if (virtqueue_active(dev, &dev->queues[i])) {
+                    dev->ops->queue_notify(dev, i);
+                }
+            }
+        }
         break;
     case VIRTIO_MMIO_QUEUE_DESC_LOW:
         if (dev->queue_sel < dev->num_queues) {
