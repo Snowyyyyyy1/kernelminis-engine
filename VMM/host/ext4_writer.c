@@ -5,6 +5,7 @@
 #include "host_util.h"
 
 #include <errno.h>
+#include <fcntl.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
@@ -633,6 +634,31 @@ static int free_unreachable(ext4_writer_t *w) {
         }
     }
     return 0;
+}
+
+static void punch_freed(ext4_writer_t *w) {
+    if (w->freed_count == 0) {
+        return;
+    }
+    qsort(w->freed, w->freed_count, sizeof(*w->freed), compare_ranges);
+    size_t merged = 0;
+    for (size_t i = 1; i < w->freed_count; i++) {
+        if (w->freed[i].start <= w->freed[merged].end) {
+            if (w->freed[i].end > w->freed[merged].end) {
+                w->freed[merged].end = w->freed[i].end;
+            }
+        } else {
+            w->freed[++merged] = w->freed[i];
+        }
+    }
+    w->freed_count = merged + 1;
+    for (size_t i = 0; i < w->freed_count; i++) {
+        struct fpunchhole hole = {
+            .fp_offset = (off_t)(w->freed[i].start * BLOCK_SIZE),
+            .fp_length = (off_t)((w->freed[i].end - w->freed[i].start) * BLOCK_SIZE),
+        };
+        (void)fcntl(w->fd, F_PUNCHHOLE, &hole);
+    }
 }
 
 static void put_extent_header(uint8_t *p, uint16_t entries, uint16_t max, uint16_t depth) {
@@ -1514,6 +1540,9 @@ int ext4_writer_finish(ext4_writer_t *w, vfs_node_t *root) {
     }
     if (rc == 0) {
         rc = free_unreachable(w);
+    }
+    if (rc == 0) {
+        punch_freed(w);
     }
     if (rc == 0) {
         rc = write_inode_tables(w, &n);
