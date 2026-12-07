@@ -1811,14 +1811,14 @@ static void jit_atomic(jit_t *j, uint32_t word) {
         if (leaf->slots[i].kind == CPU_PT_XR) {
             host[i] = jit_reg(j, regs[i], false, true);
             writes = true;
-        }
-    }
-    for (uint32_t i = 0; i < 4; ++i) {
-        if (leaf->slots[i].kind == CPU_PT_XB) {
+        } else if (leaf->slots[i].kind == CPU_PT_XB) {
             rn = regs[i];
             base = jit_reg(j, rn, true, true);
             host[i] = X_ADDR;
-        } else if (leaf->slots[i].kind == CPU_PT_XW) {
+        }
+    }
+    for (uint32_t i = 0; i < 4; ++i) {
+        if (leaf->slots[i].kind == CPU_PT_XW) {
             host[i] = jit_reg(j, regs[i], false, false);
         }
     }
