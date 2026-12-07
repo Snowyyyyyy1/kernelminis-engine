@@ -258,7 +258,7 @@ static int find_image(boot_plan_t *plan, const module_dir_t *dir, size_t dir_cou
                       ext4_node_t *image) {
     const char *release = dir->release;
     const char *dash = strrchr(release, '-');
-    char paths[9][PATH_MAX];
+    char paths[12][PATH_MAX];
     size_t n = 0;
     snprintf(paths[n++], PATH_MAX, "%s/vmlinuz", dir->path);
     snprintf(paths[n++], PATH_MAX, "%s/Image", dir->path);
@@ -268,8 +268,12 @@ static int find_image(boot_plan_t *plan, const module_dir_t *dir, size_t dir_cou
     snprintf(paths[n++], PATH_MAX, "/boot/kernel-%s", release);
     if (dash && dash[1] != '\0') {
         snprintf(paths[n++], PATH_MAX, "/boot/vmlinuz-%s", dash + 1);
+        snprintf(paths[n++], PATH_MAX, "/boot/Image-%s-%.*s", dash + 1, (int)(dash - release), release);
     }
     if (dir_count == 1) {
+        if (dash && dash[1] != '\0') {
+            snprintf(paths[n++], PATH_MAX, "/boot/Image-%s", dash + 1);
+        }
         snprintf(paths[n++], PATH_MAX, "/boot/Image.gz");
         snprintf(paths[n++], PATH_MAX, "/boot/Image");
     }
