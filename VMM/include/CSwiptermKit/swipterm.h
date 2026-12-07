@@ -28,11 +28,16 @@ typedef struct {
 swipterm_root_builder *swipterm_root_builder_create(const char *root_path, uint64_t disk_size, char **error_message);
 bool swipterm_root_builder_add_file(swipterm_root_builder *builder, const char *archive_path, void *context,
                                     swipterm_progress_handler progress, char **error_message);
+bool swipterm_root_builder_add_layer(swipterm_root_builder *builder, const char *archive_path, uint64_t offset,
+                                     uint64_t length, void *context, swipterm_progress_handler progress,
+                                     char **error_message);
 bool swipterm_root_builder_add_package(swipterm_root_builder *builder, const char *package_path,
                                        const swipterm_package_callbacks *callbacks, char **error_message);
 int swipterm_root_builder_read(swipterm_root_builder *builder, const char *path, void **data_out, size_t *size_out);
 int swipterm_root_builder_write(swipterm_root_builder *builder, const char *path, const void *data, size_t size,
                                 uint32_t mode);
+int swipterm_root_builder_write_file(swipterm_root_builder *builder, const char *path, int fd, uint32_t mode);
+int swipterm_root_builder_symlink(swipterm_root_builder *builder, const char *path, const char *target);
 int swipterm_root_builder_list(swipterm_root_builder *builder, const char *path, char ***names_out, size_t *count_out);
 bool swipterm_root_builder_finish(swipterm_root_builder *builder, char **error_message);
 void swipterm_root_builder_free(swipterm_root_builder *builder);
@@ -48,8 +53,17 @@ typedef struct {
 bool swipterm_root_export(const char *root_path, const char *archive_path, const swipterm_export_file *files,
                           size_t file_count, void *context, swipterm_progress_handler progress, char **error_message);
 
-swipterm_archive *swipterm_archive_open(const char *path, char **error_message);
-int swipterm_archive_next(swipterm_archive *archive, const char **name_out, char **error_message);
+typedef struct {
+    const char *name;
+    uint32_t mode;
+    int64_t size;
+    const char *symlink;
+    const char *hardlink;
+    int64_t data_offset;
+} swipterm_archive_entry;
+
+swipterm_archive *swipterm_archive_open(const char *path, bool decompress, char **error_message);
+int swipterm_archive_next(swipterm_archive *archive, swipterm_archive_entry *entry_out, char **error_message);
 ssize_t swipterm_archive_read(swipterm_archive *archive, void *buffer, size_t length, char **error_message);
 void swipterm_archive_close(swipterm_archive *archive);
 

@@ -25,6 +25,7 @@ enum : uint32_t {
     PACKAGE_METADATA_LIMIT = 64U << 20,
     RPM_HEADER_LIMIT = 256U << 20,
     BUILDER_READ_LIMIT = 256U << 20,
+    BUILDER_COPY_SIZE = 1U << 20,
 };
 
 vfs_node_t *vfs_node_new(uint32_t mode) {
@@ -847,6 +848,7 @@ typedef struct import_job {
     void *context;
     const swipterm_package_callbacks *package;
     bool top_level_metadata;
+    bool layer;
     char **error_message;
 } import_job_t;
 
@@ -1084,7 +1086,7 @@ static bool import_entries(const import_job_t *job, struct archive *a, bool requ
         }
 
         vfs_dirent_t *existing = vfs_dir_find(parent, leaf, leaf_len);
-        if (S_ISDIR(mode) && existing && S_ISLNK(existing->node->mode)) {
+        if (!job->layer && S_ISDIR(mode) && existing && S_ISLNK(existing->node->mode)) {
             unsigned sym_depth = 0;
             if (vfs_follow_symlink_dir(root, st, existing->node->symlink, true, &sym_depth)) {
                 vfs_node_t *tdir = st->nodes[st->depth];
@@ -1096,7 +1098,7 @@ static bool import_entries(const import_job_t *job, struct archive *a, bool requ
             report_entry(job, pathname, mode, NULL);
             continue;
         }
-        if (S_ISLNK(mode) && existing && S_ISDIR(existing->node->mode)) {
+        if (!job->layer && S_ISLNK(mode) && existing && S_ISDIR(existing->node->mode)) {
             const char *sym_target = archive_entry_symlink(entry);
             if (sym_target && sym_target[0] != '\0') {
                 unsigned sym_depth = 0;
@@ -1221,26 +1223,16 @@ static bool open_reader(struct archive **a_out, archive_stream_t *stream, int (*
     return ok;
 }
 
-static bool import_archive(swipterm_root_builder *b, const archive_input_t *input, int (*format)(struct archive *),
-                           void *context, swipterm_progress_handler progress,
-                           const swipterm_package_callbacks *package, bool top_level_metadata, char **error_message) {
+static bool import_archive(import_job_t *job, const archive_input_t *input, int (*format)(struct archive *)) {
     struct archive *a = NULL;
     archive_stream_t stream = {0};
-    bool ok = open_reader(&a, &stream, format, input, error_message);
-    import_job_t job = {
-        .builder = b,
-        .top_archive = a,
-        .top_stream = &stream,
-        .progress = progress,
-        .context = context,
-        .package = package,
-        .top_level_metadata = top_level_metadata,
-        .error_message = error_message,
-    };
-    ok = ok && import_entries(&job, a, !package);
+    bool ok = open_reader(&a, &stream, format, input, job->error_message);
+    job->top_archive = a;
+    job->top_stream = &stream;
+    ok = ok && import_entries(job, a, !job->package && !job->layer);
     archive_read_free(a);
     archive_stream_close(&stream);
-    b->failed = !ok;
+    job->builder->failed = !ok;
     return ok;
 }
 
@@ -1415,7 +1407,39 @@ bool swipterm_root_builder_add_file(swipterm_root_builder *b, const char *archiv
     if (!usable(b, error_message) || !open_input(archive_path, "failed to open archive", &input, error_message)) {
         return false;
     }
-    bool ok = import_archive(b, &input, archive_read_support_format_tar, context, progress, NULL, false, error_message);
+    import_job_t job = {
+        .builder = b,
+        .progress = progress,
+        .context = context,
+        .error_message = error_message,
+    };
+    bool ok = import_archive(&job, &input, archive_read_support_format_tar);
+    close(input.fd);
+    return ok;
+}
+
+bool swipterm_root_builder_add_layer(swipterm_root_builder *b, const char *archive_path, uint64_t offset,
+                                     uint64_t length, void *context, swipterm_progress_handler progress,
+                                     char **error_message) {
+    archive_input_t input;
+    if (!usable(b, error_message) || !open_input(archive_path, "failed to open layer", &input, error_message)) {
+        return false;
+    }
+    bool ok = offset <= input.size && (length == 0 || length <= input.size - offset);
+    if (ok) {
+        input.offset = offset;
+        input.size = length == 0 ? input.size - offset : length;
+        import_job_t job = {
+            .builder = b,
+            .progress = progress,
+            .context = context,
+            .layer = true,
+            .error_message = error_message,
+        };
+        ok = import_archive(&job, &input, archive_read_support_format_tar);
+    } else {
+        set_error(error_message, "the layer range exceeds the file");
+    }
     close(input.fd);
     return ok;
 }
@@ -1429,18 +1453,24 @@ bool swipterm_root_builder_add_package(swipterm_root_builder *b, const char *pac
     static const uint8_t rpm_magic[4] = {0xED, 0xAB, 0xEE, 0xDB};
     uint8_t magic[8] = {0};
     ssize_t magic_len = pread(input.fd, magic, sizeof(magic), 0);
+    import_job_t job = {
+        .builder = b,
+        .progress = callbacks->progress,
+        .context = callbacks->context,
+        .package = callbacks,
+        .error_message = error_message,
+    };
     bool ok;
     if (magic_len == (ssize_t)sizeof(magic) && memcmp(magic, "!<arch>\n", 8) == 0) {
         ok = import_deb(b, &input, callbacks, error_message);
     } else if (magic_len >= 4 && memcmp(magic, rpm_magic, sizeof(rpm_magic)) == 0) {
         ok = rpm_payload_offset(input.fd, input.size, &input.offset, error_message);
         input.size -= input.offset;
-        ok = ok && import_archive(b, &input, archive_read_support_format_cpio, callbacks->context,
-                                  callbacks->progress, callbacks, false, error_message);
+        ok = ok && import_archive(&job, &input, archive_read_support_format_cpio);
         b->failed = !ok;
     } else {
-        ok = import_archive(b, &input, archive_read_support_format_tar, callbacks->context, callbacks->progress,
-                            callbacks, true, error_message);
+        job.top_level_metadata = true;
+        ok = import_archive(&job, &input, archive_read_support_format_tar);
     }
     close(input.fd);
     return ok;
@@ -1529,27 +1559,99 @@ int swipterm_root_builder_list(swipterm_root_builder *b, const char *path, char 
     return 0;
 }
 
+static int resolve_file_target(swipterm_root_builder *b, const char *path, vfs_node_t **parent_out,
+                               const char **leaf_out, size_t *leaf_len_out) {
+    if (b->failed || b->finished) {
+        return -LINUX_EINVAL;
+    }
+    if (!vfs_resolve_parent(b->root, &b->st, path, true, parent_out, leaf_out, leaf_len_out) || !*parent_out) {
+        return -LINUX_EINVAL;
+    }
+    vfs_dirent_t *existing = vfs_dir_find(*parent_out, *leaf_out, *leaf_len_out);
+    return existing && S_ISDIR(existing->node->mode) ? -LINUX_EISDIR : 0;
+}
+
+static int builder_failure(swipterm_root_builder *b, int rc) {
+    b->failed = true;
+    return rc == -ENOMEM ? -LINUX_ENOMEM : rc == -ENOSPC ? -LINUX_ENOSPC : -LINUX_EIO;
+}
+
 int swipterm_root_builder_write(swipterm_root_builder *b, const char *path, const void *data, size_t size,
                                 uint32_t mode) {
-    if (b->failed || b->finished) {
+    vfs_node_t *parent = NULL;
+    const char *leaf = NULL;
+    size_t leaf_len = 0;
+    int rc = resolve_file_target(b, path, &parent, &leaf, &leaf_len);
+    if (rc < 0) {
+        return rc;
+    }
+    rc = vfs_write_file(b->writer, parent, leaf, leaf_len, data, size, mode);
+    return rc < 0 ? builder_failure(b, rc) : 0;
+}
+
+int swipterm_root_builder_write_file(swipterm_root_builder *b, const char *path, int fd, uint32_t mode) {
+    vfs_node_t *parent = NULL;
+    const char *leaf = NULL;
+    size_t leaf_len = 0;
+    int rc = resolve_file_target(b, path, &parent, &leaf, &leaf_len);
+    if (rc < 0) {
+        return rc;
+    }
+    vfs_node_t *node = vfs_node_new(S_IFREG | (mode & 07777U));
+    uint8_t *buffer = malloc(BUILDER_COPY_SIZE);
+    if (!node || !buffer) {
+        vfs_node_release(node);
+        free(buffer);
+        return -LINUX_ENOMEM;
+    }
+    uint64_t size = 0;
+    bool read_failed = false;
+    for (;;) {
+        ssize_t n = read(fd, buffer, BUILDER_COPY_SIZE);
+        if (n < 0 && errno == EINTR) {
+            continue;
+        }
+        if (n <= 0) {
+            read_failed = n < 0;
+            break;
+        }
+        rc = ext4_writer_write(b->writer, node, size, buffer, (size_t)n);
+        if (rc < 0) {
+            break;
+        }
+        size += (uint64_t)n;
+    }
+    free(buffer);
+    int end_rc = ext4_writer_end_file(b->writer, node, size);
+    if (rc == 0) {
+        rc = end_rc;
+    }
+    if (rc == 0 && !read_failed && !vfs_dir_set(parent, leaf, leaf_len, node)) {
+        rc = -ENOMEM;
+    }
+    vfs_node_release(node);
+    if (rc < 0) {
+        return builder_failure(b, rc);
+    }
+    return read_failed ? -LINUX_EIO : 0;
+}
+
+int swipterm_root_builder_symlink(swipterm_root_builder *b, const char *path, const char *target) {
+    size_t target_len = strlen(target);
+    if (target_len == 0 || target_len > VFS_MAX_SYMLINK_LEN) {
         return -LINUX_EINVAL;
     }
     vfs_node_t *parent = NULL;
     const char *leaf = NULL;
     size_t leaf_len = 0;
-    if (!vfs_resolve_parent(b->root, &b->st, path, true, &parent, &leaf, &leaf_len) || !parent) {
-        return -LINUX_EINVAL;
-    }
-    vfs_dirent_t *existing = vfs_dir_find(parent, leaf, leaf_len);
-    if (existing && S_ISDIR(existing->node->mode)) {
-        return -LINUX_EISDIR;
-    }
-    int rc = vfs_write_file(b->writer, parent, leaf, leaf_len, data, size, mode);
+    int rc = resolve_file_target(b, path, &parent, &leaf, &leaf_len);
     if (rc < 0) {
-        b->failed = true;
-        return rc == -ENOMEM ? -LINUX_ENOMEM : rc == -ENOSPC ? -LINUX_ENOSPC : -LINUX_EIO;
+        return rc;
     }
-    return 0;
+    vfs_node_t *node = vfs_node_new(S_IFLNK | 0777U);
+    bool ok = node && (node->symlink = strdup(target)) && vfs_dir_set(parent, leaf, leaf_len, node);
+    vfs_node_release(node);
+    return ok ? 0 : -LINUX_ENOMEM;
 }
 
 static bool stage_metadata(const char *path, char **error_message) {

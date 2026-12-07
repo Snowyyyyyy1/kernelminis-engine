@@ -36,6 +36,13 @@ enum {
 };
 
 enum {
+    ARCHIVE_FILTER_NONE = 0,
+    ARCHIVE_FORMAT_BASE_MASK = 0xff0000,
+    ARCHIVE_FORMAT_TAR = 0x30000,
+    ARCHIVE_FORMAT_RAW = 0x90000,
+};
+
+enum {
     ARCHIVE_ENTRY_ACL_EXECUTE = 0x00000001,
     ARCHIVE_ENTRY_ACL_WRITE = 0x00000002,
     ARCHIVE_ENTRY_ACL_READ = 0x00000004,
@@ -52,6 +59,7 @@ enum {
 typedef la_ssize_t archive_read_callback(struct archive *, void *_client_data, const void **_buffer);
 typedef int archive_open_callback(struct archive *, void *_client_data);
 typedef int archive_close_callback(struct archive *, void *_client_data);
+typedef la_int64_t archive_skip_callback(struct archive *, void *_client_data, la_int64_t request);
 
 extern struct archive *archive_read_new(void);
 extern int archive_read_support_filter_all(struct archive *);
@@ -60,13 +68,18 @@ extern int archive_read_support_format_tar(struct archive *);
 extern int archive_read_support_format_ar(struct archive *);
 extern int archive_read_support_format_cpio(struct archive *);
 extern int archive_read_support_format_raw(struct archive *);
+extern int archive_read_set_format(struct archive *, int);
 extern int archive_read_open(struct archive *, void *_client_data, archive_open_callback *,
                              archive_read_callback *, archive_close_callback *);
+extern int archive_read_open2(struct archive *, void *_client_data, archive_open_callback *, archive_read_callback *,
+                              archive_skip_callback *, archive_close_callback *);
 extern int archive_read_next_header(struct archive *, struct archive_entry **);
 extern int archive_read_data_block(struct archive *, const void **buff, size_t *size, la_int64_t *offset);
 extern la_ssize_t archive_read_data(struct archive *, void *, size_t);
 extern int archive_read_free(struct archive *);
 extern la_int64_t archive_filter_bytes(struct archive *, int);
+extern int archive_filter_code(struct archive *, int);
+extern int archive_format(struct archive *);
 extern const char *archive_error_string(struct archive *);
 extern void archive_set_error(struct archive *, int _err, const char *fmt, ...);
 

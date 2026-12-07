@@ -6,9 +6,18 @@ extension LibswiptermHTTPResponse: @retroactive @unchecked Sendable {}
 
 public enum HTTPClient {
     public static func data(from url: URL) async throws -> (Data, HTTPURLResponse) {
-        let (call, response, httpResponse) = try await execute(url)
+        try await data(for: URLRequest(url: url))
+    }
+
+    public static func data(for request: URLRequest) async throws -> (Data, HTTPURLResponse) {
+        let (call, response, httpResponse) = try await execute(request)
         let data = try await perform(call) {
-            try response.readAll()
+            var error: NSError?
+            let body = LibswiptermReadHTTPResponseBody(response, &error)
+            if let error {
+                throw error
+            }
+            return body ?? Data()
         }
         return (data, httpResponse)
     }
@@ -18,25 +27,49 @@ public enum HTTPClient {
         to destination: URL,
         progress: @escaping @Sendable (_ bytesWritten: Int64, _ totalBytes: Int64?) -> Void
     ) async throws -> HTTPURLResponse {
-        let (call, response, httpResponse) = try await execute(url)
+        try await download(for: URLRequest(url: url), to: destination, progress: progress)
+    }
+
+    public static func download(
+        for request: URLRequest,
+        to destination: URL,
+        digest: String? = nil,
+        size: Int64? = nil,
+        progress: @escaping @Sendable (_ bytesWritten: Int64, _ totalBytes: Int64?) -> Void
+    ) async throws -> HTTPURLResponse {
+        let (call, response, httpResponse) = try await execute(request)
+        guard (200 ..< 300).contains(httpResponse.statusCode) else {
+            response.close()
+            return httpResponse
+        }
         let handler = DownloadHandler(onProgress: progress)
         try await perform(call) {
-            try response.download(destination.path, handler: handler)
+            try response.download(destination.path, digest: digest ?? "", size: size ?? -1, handler: handler)
         }
         return httpResponse
     }
 
-    private static func execute(_ url: URL) async throws -> (LibswiptermHTTPRequest, LibswiptermHTTPResponse, HTTPURLResponse) {
+    private static func execute(_ request: URLRequest) async throws -> (LibswiptermHTTPRequest, LibswiptermHTTPResponse, HTTPURLResponse) {
         var error: NSError?
-        guard let call = LibswiptermNewHTTPRequest(url.absoluteString, &error) else {
+        guard let call = LibswiptermNewHTTPRequest(request.url!.absoluteString, &error) else {
             throw error!
         }
+        if let method = request.httpMethod {
+            call.setMethod(method)
+        }
+        for (name, value) in request.allHTTPHeaderFields ?? [:] {
+            call.setHeader(name, value: value)
+        }
         let response = try await perform(call) { try call.execute() }
+        var headers: [String: String] = [:]
+        for index in 0 ..< response.headerCount() {
+            headers[response.headerName(index)] = response.headerValue(index)
+        }
         let httpResponse = HTTPURLResponse(
             url: URL(string: response.url())!,
             statusCode: Int(response.statusCode()),
             httpVersion: nil,
-            headerFields: nil
+            headerFields: headers
         )!
         return (call, response, httpResponse)
     }

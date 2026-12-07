@@ -29,8 +29,14 @@ static int input_fill(archive_stream_t *s, struct archive *a) {
         return 0;
     }
     for (;;) {
-        ssize_t n = s->in.entry ? (ssize_t)archive_read_data(s->in.entry, s->in_buf, STREAM_BUF_SIZE)
-                                : read(s->in.fd, s->in_buf, STREAM_BUF_SIZE);
+        ssize_t n;
+        if (s->in.entry) {
+            n = (ssize_t)archive_read_data(s->in.entry, s->in_buf, STREAM_BUF_SIZE);
+        } else {
+            uint64_t remaining = s->in.size - s->pos;
+            size_t want = remaining < STREAM_BUF_SIZE ? (size_t)remaining : STREAM_BUF_SIZE;
+            n = want > 0 ? pread(s->in.fd, s->in_buf, want, (off_t)(s->in.offset + s->pos)) : 0;
+        }
         if (n < 0 && !s->in.entry && errno == EINTR) {
             continue;
         }
@@ -135,6 +141,15 @@ static la_ssize_t stream_read(struct archive *a, void *client, const void **buff
     }
 }
 
+static la_int64_t stream_skip(struct archive *a, void *client, la_int64_t request) {
+    (void)a;
+    archive_stream_t *s = client;
+    uint64_t remaining = s->in.size - s->pos;
+    uint64_t skipped = (uint64_t)request < remaining ? (uint64_t)request : remaining;
+    s->pos += skipped;
+    return (la_int64_t)skipped;
+}
+
 static const uint8_t *tail_bytes(const archive_stream_t *s, uint64_t off, size_t len, uint8_t *buf) {
     return pread_all(s->in.fd, buf, len, (off_t)(s->in.offset + off)) == (ssize_t)len ? buf : NULL;
 }
@@ -183,10 +198,6 @@ static uint64_t xz_uncompressed_size(const archive_stream_t *s) {
 
 int archive_stream_open(archive_stream_t *s, struct archive *a, const archive_input_t *input) {
     *s = (archive_stream_t){.in = *input};
-    if (!s->in.entry && lseek(s->in.fd, (off_t)s->in.offset, SEEK_SET) < 0) {
-        archive_set_error(a, errno, "%s", strerror(errno));
-        return ARCHIVE_FATAL;
-    }
     s->in_buf = malloc(STREAM_BUF_SIZE);
     if (!s->in_buf) {
         archive_set_error(a, ENOMEM, "%s", strerror(ENOMEM));
@@ -230,7 +241,8 @@ int archive_stream_open(archive_stream_t *s, struct archive *a, const archive_in
     }
     int r = s->codec == CODEC_NONE ? archive_read_support_filter_all(a) : archive_read_support_filter_none(a);
     if (r == ARCHIVE_OK || r == ARCHIVE_WARN) {
-        r = archive_read_open(a, s, NULL, stream_read, NULL);
+        r = s->codec == CODEC_NONE && !s->in.entry ? archive_read_open2(a, s, NULL, stream_read, stream_skip, NULL)
+                                                   : archive_read_open(a, s, NULL, stream_read, NULL);
     }
     return r == ARCHIVE_WARN ? ARCHIVE_OK : r;
 }
@@ -270,7 +282,7 @@ void swipterm_archive_close(swipterm_archive *archive) {
     free(archive);
 }
 
-swipterm_archive *swipterm_archive_open(const char *path, char **error_message) {
+swipterm_archive *swipterm_archive_open(const char *path, bool decompress, char **error_message) {
     if (error_message) {
         *error_message = NULL;
     }
@@ -293,9 +305,12 @@ swipterm_archive *swipterm_archive_open(const char *path, char **error_message) 
         return NULL;
     }
     archive_input_t input = {.fd = archive->fd, .size = (uint64_t)st.st_size};
-    if (archive_read_support_format_tar(archive->archive) != ARCHIVE_OK ||
-        archive_read_support_format_raw(archive->archive) != ARCHIVE_OK ||
-        archive_stream_open(&archive->stream, archive->archive, &input) != ARCHIVE_OK) {
+    struct archive_entry *entry = NULL;
+    int format = decompress ? archive_read_set_format(archive->archive, ARCHIVE_FORMAT_RAW)
+                            : archive_read_support_format_raw(archive->archive);
+    if (format != ARCHIVE_OK || (!decompress && archive_read_support_format_tar(archive->archive) != ARCHIVE_OK) ||
+        archive_stream_open(&archive->stream, archive->archive, &input) != ARCHIVE_OK ||
+        (decompress && archive_read_next_header(archive->archive, &entry) != ARCHIVE_OK)) {
         set_error(error_message, archive_error_string(archive->archive));
         swipterm_archive_close(archive);
         return NULL;
@@ -303,25 +318,35 @@ swipterm_archive *swipterm_archive_open(const char *path, char **error_message) 
     return archive;
 }
 
-int swipterm_archive_next(swipterm_archive *archive, const char **name_out, char **error_message) {
+int swipterm_archive_next(swipterm_archive *archive, swipterm_archive_entry *entry_out, char **error_message) {
     if (error_message) {
         *error_message = NULL;
     }
+    struct archive *a = archive->archive;
     struct archive_entry *entry = NULL;
-    for (;;) {
-        int r = archive_read_next_header(archive->archive, &entry);
-        if (r == ARCHIVE_EOF) {
-            return 0;
-        }
-        if (r != ARCHIVE_OK && r != ARCHIVE_WARN) {
-            set_error(error_message, archive_error_string(archive->archive));
-            return -1;
-        }
-        if ((archive_entry_mode(entry) & S_IFMT) == S_IFREG) {
-            *name_out = archive_entry_pathname(entry);
-            return 1;
-        }
+    int r = archive_read_next_header(a, &entry);
+    if (r == ARCHIVE_EOF) {
+        return 0;
     }
+    if (r != ARCHIVE_OK && r != ARCHIVE_WARN) {
+        set_error(error_message, archive_error_string(a));
+        return -1;
+    }
+    uint32_t mode = (uint32_t)archive_entry_mode(entry);
+    if ((mode & S_IFMT) == 0) {
+        mode |= S_IFREG;
+    }
+    bool addressable = archive->stream.codec == CODEC_NONE && archive_filter_code(a, 0) == ARCHIVE_FILTER_NONE &&
+                       (archive_format(a) & ARCHIVE_FORMAT_BASE_MASK) == ARCHIVE_FORMAT_TAR;
+    *entry_out = (swipterm_archive_entry){
+        .name = archive_entry_pathname(entry),
+        .mode = mode,
+        .size = archive_entry_size_is_set(entry) ? archive_entry_size(entry) : -1,
+        .symlink = archive_entry_symlink(entry),
+        .hardlink = archive_entry_hardlink(entry),
+        .data_offset = addressable ? archive_filter_bytes(a, 0) : -1,
+    };
+    return 1;
 }
 
 ssize_t swipterm_archive_read(swipterm_archive *archive, void *buffer, size_t length, char **error_message) {

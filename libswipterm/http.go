@@ -2,12 +2,18 @@ package libswipterm
 
 import (
 	"context"
+	"crypto/sha256"
+	"crypto/sha512"
+	"encoding/hex"
 	"errors"
+	"hash"
 	"io"
 	"net/http"
 	"net/http/httptrace"
 	"os"
 	"path/filepath"
+	"slices"
+	"strings"
 	"syscall"
 	"time"
 
@@ -50,6 +56,14 @@ func NewHTTPRequest(link string) (*HTTPRequest, error) {
 	return r, nil
 }
 
+func (r *HTTPRequest) SetMethod(method string) {
+	r.request.Method = method
+}
+
+func (r *HTTPRequest) SetHeader(name string, value string) {
+	r.request.Header.Set(name, value)
+}
+
 func (r *HTTPRequest) Execute() (*HTTPResponse, error) {
 	request := r.request.WithContext(httptrace.WithClientTrace(r.request.Context(), &httptrace.ClientTrace{
 		GotConn: func(httptrace.GotConnInfo) {
@@ -62,7 +76,12 @@ func (r *HTTPRequest) Execute() (*HTTPResponse, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &HTTPResponse{request: r, response: response}, nil
+	headerNames := make([]string, 0, len(response.Header))
+	for name := range response.Header {
+		headerNames = append(headerNames, name)
+	}
+	slices.Sort(headerNames)
+	return &HTTPResponse{request: r, response: response, headerNames: headerNames}, nil
 }
 
 func (r *HTTPRequest) Cancel() {
@@ -89,8 +108,9 @@ type HTTPDownloadHandler interface {
 }
 
 type HTTPResponse struct {
-	request  *HTTPRequest
-	response *http.Response
+	request     *HTTPRequest
+	response    *http.Response
+	headerNames []string
 }
 
 func (r *HTTPResponse) StatusCode() int32 {
@@ -101,18 +121,65 @@ func (r *HTTPResponse) URL() string {
 	return r.response.Request.URL.String()
 }
 
+func (r *HTTPResponse) HeaderCount() int32 {
+	return int32(len(r.headerNames))
+}
+
+func (r *HTTPResponse) HeaderName(index int32) string {
+	return r.headerNames[index]
+}
+
+func (r *HTTPResponse) HeaderValue(index int32) string {
+	return strings.Join(r.response.Header[r.headerNames[index]], ", ")
+}
+
 func (r *HTTPResponse) ReadAll() ([]byte, error) {
-	defer r.close()
+	defer r.Close()
 	return io.ReadAll(idleReader{r})
 }
 
-func (r *HTTPResponse) Download(destination string, handler HTTPDownloadHandler) error {
-	defer r.close()
+// A free function exposes the NSError out parameter to Swift even when an empty slice bridges to nil.
+func ReadHTTPResponseBody(response *HTTPResponse) ([]byte, error) {
+	return response.ReadAll()
+}
+
+func (r *HTTPResponse) Download(destination string, digest string, size int64, handler HTTPDownloadHandler) error {
+	defer r.Close()
+	var (
+		hasher   hash.Hash
+		expected []byte
+	)
+	if digest != "" {
+		algorithm, encoded, _ := strings.Cut(digest, ":")
+		switch algorithm {
+		case "sha256":
+			hasher = sha256.New()
+		case "sha512":
+			hasher = sha512.New()
+		default:
+			return E.New("unsupported digest algorithm: ", algorithm)
+		}
+		var err error
+		expected, err = hex.DecodeString(encoded)
+		if err != nil || len(expected) != hasher.Size() {
+			return E.New("invalid digest: ", digest)
+		}
+	}
 	file, err := os.CreateTemp(filepath.Dir(destination), "."+filepath.Base(destination)+".*")
 	if err != nil {
 		return r.request.fileError(err)
 	}
-	err = r.transfer(file, handler)
+	err = r.transfer(file, hasher, size, handler)
+	if err == nil && size >= 0 {
+		var info os.FileInfo
+		info, err = file.Stat()
+		if err == nil && info.Size() != size {
+			err = E.New("downloaded size ", info.Size(), " does not match expected size ", size)
+		}
+	}
+	if err == nil && hasher != nil && !slices.Equal(hasher.Sum(nil), expected) {
+		err = E.New("downloaded content does not match digest ", digest)
+	}
 	err = E.Append(err, file.Close(), func(err error) error {
 		return r.request.fileError(E.Cause(err, "close ", file.Name()))
 	})
@@ -128,8 +195,12 @@ func (r *HTTPResponse) Download(destination string, handler HTTPDownloadHandler)
 	return err
 }
 
-func (r *HTTPResponse) transfer(file *os.File, handler HTTPDownloadHandler) error {
+func (r *HTTPResponse) transfer(file *os.File, hasher hash.Hash, size int64, handler HTTPDownloadHandler) error {
 	buffer := make([]byte, readBufferSize)
+	total := r.response.ContentLength
+	if size >= 0 {
+		total = size
+	}
 	var (
 		written  int64
 		reported time.Time
@@ -141,14 +212,20 @@ func (r *HTTPResponse) transfer(file *os.File, handler HTTPDownloadHandler) erro
 			if writeErr != nil {
 				return r.request.fileError(writeErr)
 			}
+			if hasher != nil {
+				hasher.Write(buffer[:n])
+			}
 			written += int64(n)
+			if size >= 0 && written > size {
+				return E.New("download exceeds expected size ", size)
+			}
 			if time.Since(reported) >= progressInterval {
 				reported = time.Now()
-				handler.Progress(written, r.response.ContentLength)
+				handler.Progress(written, total)
 			}
 		}
 		if errors.Is(err, io.EOF) {
-			handler.Progress(written, r.response.ContentLength)
+			handler.Progress(written, total)
 			return nil
 		}
 		if err != nil {
@@ -157,7 +234,7 @@ func (r *HTTPResponse) transfer(file *os.File, handler HTTPDownloadHandler) erro
 	}
 }
 
-func (r *HTTPResponse) close() {
+func (r *HTTPResponse) Close() {
 	r.request.Cancel()
 	r.response.Body.Close()
 }

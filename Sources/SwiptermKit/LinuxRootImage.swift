@@ -148,7 +148,7 @@ public struct LinuxRootImage: Sendable {
 public final class LinuxRootImageBuilder: @unchecked Sendable {
     private static let diskSize: UInt64 = 64 << 30
 
-    private let root: URL
+    let root: URL
     private let handle: OpaquePointer
 
     public init(root: URL) throws {
@@ -174,6 +174,25 @@ public final class LinuxRootImageBuilder: @unchecked Sendable {
                     swipterm_root_builder_add_file(self.handle, path, context, report, message)
                 }
             }
+        }
+    }
+
+    public func addLayers(_ layers: [LinuxRootLayer], progress: @escaping @Sendable (Double) -> Void) async throws {
+        let total = Double(max(layers.reduce(0) { $0 + $1.size }, 1))
+        var completed: Int64 = 0
+        for layer in layers where layer.range?.isEmpty != true {
+            let base = Double(completed) / total
+            let weight = Double(layer.size) / total
+            try await LinuxRootImage.run({ progress(base + $0 * weight) }) { context, report, message in
+                withExtendedLifetime(self) {
+                    layer.url.withUnsafeFileSystemRepresentation { path in
+                        swipterm_root_builder_add_layer(
+                            self.handle, path, layer.range?.lowerBound ?? 0, UInt64(layer.range?.count ?? 0), context, report, message
+                        )
+                    }
+                }
+            }
+            completed += layer.size
         }
     }
 
@@ -241,6 +260,21 @@ public final class LinuxRootImageBuilder: @unchecked Sendable {
         try check(code)
     }
 
+    public func write(contentsOf source: URL, to path: String, permissions: UInt32 = 0o644) async throws {
+        let file = try FileHandle(forReadingFrom: source)
+        defer { try? file.close() }
+        let descriptor = file.fileDescriptor
+        try await blocking {
+            try withExtendedLifetime(self) {
+                try check(swipterm_root_builder_write_file(self.handle, path, descriptor, permissions))
+            }
+        }
+    }
+
+    public func createSymbolicLink(at path: String, withDestination target: String) throws {
+        try check(swipterm_root_builder_symlink(handle, path, target))
+    }
+
     public func remove(_ path: String) throws {
         try check(swipterm_root_builder_remove(handle, path))
     }
@@ -262,6 +296,18 @@ public final class LinuxRootImageBuilder: @unchecked Sendable {
         var report: swipterm_progress_handler?
         var metadata: [String: Data] = [:]
         var entries: [LinuxPackageContents.Entry] = []
+    }
+}
+
+public struct LinuxRootLayer: Sendable {
+    public let url: URL
+    public let range: Range<UInt64>?
+    public let size: Int64
+
+    public init(url: URL, range: Range<UInt64>? = nil, size: Int64) {
+        self.url = url
+        self.range = range
+        self.size = size
     }
 }
 
