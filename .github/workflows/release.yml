@@ -112,12 +112,12 @@ jobs:
       - name: Install Dependencies
         run: |
           missing=()
-          for cmd in bc bison clang flex ld.lld llvm-ar make perl python3 ccache; do
+          for cmd in bc bison clang depmod flex ld.lld llvm-ar make perl python3 ccache; do
             command -v "$cmd" >/dev/null || missing+=("$cmd")
           done
           if [ "${#missing[@]}" -gt 0 ]; then
             sudo apt-get update
-            sudo apt-get install -y --no-install-recommends bc bison ccache clang flex libc6-dev lld llvm make perl python3
+            sudo apt-get install -y --no-install-recommends bc bison ccache clang flex kmod libc6-dev lld llvm make perl python3
           fi
           echo "/usr/lib/ccache" >> "$GITHUB_PATH"
 
@@ -126,7 +126,7 @@ jobs:
 
       - name: Publish Kernel
         run: |
-          gh release create "$KERNEL_TAG" build/vmlinux build/asm/host.h --target "$GITHUB_SHA" \
+          gh release create "$KERNEL_TAG" build/vmlinux build/asm/host.h build/modules.cpio --target "$GITHUB_SHA" \
             --title "$KERNEL_TAG" --notes "vmlinux $(git rev-parse --short HEAD)" --prerelease
         env:
           KERNEL_TAG: ${{ needs.resolve.outputs.kernel-tag }}
@@ -170,7 +170,9 @@ jobs:
           p2=$!
           gh release download "$KERNEL_TAG" --pattern host.h --dir build/asm &
           p3=$!
-          wait "$p1" && wait "$p2" && wait "$p3"
+          gh release download "$KERNEL_TAG" --pattern modules.cpio --dir build &
+          p4=$!
+          wait "$p1" && wait "$p2" && wait "$p3" && wait "$p4"
           go run ./internal/cmd/build_libswipterm
         env:
           GUEST_TAG: ${{ needs.resolve.outputs.guest-tag }}

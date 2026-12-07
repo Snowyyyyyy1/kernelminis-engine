@@ -107,6 +107,10 @@ typedef struct swipterm_kernel {
     void (*preempt)(void *kernel);
     // Called after every CPU has returned from run.
     void (*destroy)(void *kernel);
+
+    // A newc cpio archive appended to the initramfs.
+    const uint8_t *modules_start;
+    const uint8_t *modules_end;
 } swipterm_kernel;
 
 #endif

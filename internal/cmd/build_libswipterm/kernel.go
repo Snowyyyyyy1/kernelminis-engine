@@ -93,7 +93,7 @@ func buildKernelObjects(platform platform, object *elf2macho.Object) ([]string, 
 		return nil, err
 	}
 	kernelObject := filepath.Join(directory, "vmlinux.o")
-	sources := []string{"runtime.c", "image.c", "stack.S"}
+	sources := []string{"runtime.c", "image.c", "stack.S", "modules.S"}
 	objects := make([]string, 1+len(sources))
 	objects[0] = kernelObject
 	var group errgroup.Group

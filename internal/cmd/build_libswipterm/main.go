@@ -186,6 +186,7 @@ func prepareInputs() error {
 		{artifact.Guest, "initramfs.cpio.gz", buildPath},
 		{artifact.Kernel, "vmlinux", buildPath},
 		{artifact.Kernel, "host.h", buildPath + "/asm"},
+		{artifact.Kernel, "modules.cpio", buildPath},
 	} {
 		group.Go(func() error {
 			path := filepath.Join(input.directory, input.name)

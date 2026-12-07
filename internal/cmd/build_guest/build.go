@@ -18,6 +18,7 @@ import (
 
 	"github.com/sagernet/sing/common"
 	E "github.com/sagernet/sing/common/exceptions"
+	"github.com/swipt-automation/SwiptermKit/internal/cpio"
 	"github.com/swipt-automation/SwiptermKit/internal/tool"
 
 	"golang.org/x/sync/errgroup"
@@ -55,19 +56,19 @@ type initramfsEntry struct {
 }
 
 var initramfs = []initramfsEntry{
-	{"dev", cpioDirectory | 0o755, ""},
-	{"mnt", cpioDirectory | 0o755, ""},
-	{"mnt/root", cpioDirectory | 0o755, ""},
-	{"proc", cpioDirectory | 0o555, ""},
-	{"run", cpioDirectory | 0o755, ""},
-	{"sbin", cpioDirectory | 0o755, ""},
-	{"sys", cpioDirectory | 0o555, ""},
-	{"init", cpioRegular | 0o755, "swiptermd"},
-	{"cmd_stub", cpioRegular | 0o755, "cmd_stub"},
-	{"guest_clip", cpioRegular | 0o755, "guest_clip"},
-	{"sbin/modprobe", cpioRegular | 0o755, "modprobe"},
-	{"sbin/e2fsck", cpioRegular | 0o755, "e2fsprogs/e2fsck"},
-	{"sbin/tune2fs", cpioRegular | 0o755, "e2fsprogs/tune2fs"},
+	{"dev", cpio.Directory | 0o755, ""},
+	{"mnt", cpio.Directory | 0o755, ""},
+	{"mnt/root", cpio.Directory | 0o755, ""},
+	{"proc", cpio.Directory | 0o555, ""},
+	{"run", cpio.Directory | 0o755, ""},
+	{"sbin", cpio.Directory | 0o755, ""},
+	{"sys", cpio.Directory | 0o555, ""},
+	{"init", cpio.Regular | 0o755, "swiptermd"},
+	{"cmd_stub", cpio.Regular | 0o755, "cmd_stub"},
+	{"guest_clip", cpio.Regular | 0o755, "guest_clip"},
+	{"sbin/modprobe", cpio.Regular | 0o755, "modprobe"},
+	{"sbin/e2fsck", cpio.Regular | 0o755, "e2fsprogs/e2fsck"},
+	{"sbin/tune2fs", cpio.Regular | 0o755, "e2fsprogs/tune2fs"},
 }
 
 type builder struct {
@@ -325,7 +326,7 @@ func (b *builder) buildDaemons() error {
 }
 
 func (b *builder) buildInitramfs() error {
-	entries := make([]cpioEntry, 0, len(initramfs))
+	entries := make([]cpio.Entry, 0, len(initramfs))
 	for _, entry := range initramfs {
 		var data []byte
 		if entry.source != "" {
@@ -335,7 +336,7 @@ func (b *builder) buildInitramfs() error {
 				return err
 			}
 		}
-		entries = append(entries, cpioEntry{name: entry.path, mode: entry.mode, data: data})
+		entries = append(entries, cpio.Entry{Name: entry.path, Mode: entry.mode, Data: data})
 	}
 	if err := os.MkdirAll(filepath.Dir(outputPath), 0o755); err != nil {
 		return err
@@ -346,7 +347,7 @@ func (b *builder) buildInitramfs() error {
 	}
 	writer, err := gzip.NewWriterLevel(file, gzip.BestCompression)
 	if err == nil {
-		err = writeCPIO(writer, entries, b.epoch)
+		err = cpio.Write(writer, entries, b.epoch)
 		err = E.Errors(err, writer.Close())
 	}
 	err = E.Errors(err, file.Close())

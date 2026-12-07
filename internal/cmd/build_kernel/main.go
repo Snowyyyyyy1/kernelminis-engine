@@ -12,52 +12,70 @@ import (
 	"time"
 
 	E "github.com/sagernet/sing/common/exceptions"
+	"github.com/swipt-automation/SwiptermKit/internal/cpio"
 	"github.com/swipt-automation/SwiptermKit/internal/tool"
 )
 
 const (
 	kernelRepository = "https://github.com/swipt-automation/swipterm-kernel.git"
-	kernelCommit     = "217ecfa85c7730195051a93d58754278c0726a55"
+	kernelCommit     = "ace7923618bfcac92416d8a06b207040d9b4451b"
 	defconfigPath    = "arch/swipterm/configs/container_defconfig"
 	headerPath       = "arch/swipterm/include/asm/host.h"
 	outputPath       = "build/vmlinux"
 	headerOutputPath = "build/asm/host.h"
+	modulesPath      = "build/modules.cpio"
 
 	packagePath        = "internal/cmd/build_kernel"
 	builderPath        = "build/build_kernel"
 	containerName      = "swipterm-kernel"
 	containerDirectory = "/src"
+	containerSource    = "/kernel"
 )
 
 var configLine = regexp.MustCompile(`^(?:(CONFIG_[A-Za-z0-9_]+)=.*|# (CONFIG_[A-Za-z0-9_]+) is not set)$`)
 
 func main() {
+	var source string
+	if len(os.Args) > 1 {
+		source = os.Args[1]
+	}
 	var err error
 	if runtime.GOOS == "linux" {
-		err = build()
+		err = build(source)
 	} else {
-		err = buildInContainer()
+		err = buildInContainer(source)
 	}
 	if err != nil {
 		log.Fatal(err)
 	}
 }
 
-func buildInContainer() error {
+func buildInContainer(source string) error {
 	directory, err := os.Getwd()
 	if err != nil {
 		return err
+	}
+	run := []string{
+		"run", "--rm",
+		"-v", directory + ":" + containerDirectory,
+		"-v", containerName + ":/root/.cache",
+		"-w", containerDirectory,
+	}
+	if source != "" {
+		source, err = filepath.Abs(source)
+		if err != nil {
+			return err
+		}
+		run = append(run, "-v", source+":"+containerSource+":ro", containerName, containerDirectory+"/"+builderPath, containerSource)
+	} else {
+		run = append(run, containerName, containerDirectory+"/"+builderPath)
 	}
 	compile := exec.Command("go", "build", "-o", builderPath, "./"+packagePath)
 	compile.Env = append(os.Environ(), "GOOS=linux", "GOARCH="+runtime.GOARCH, "CGO_ENABLED=0")
 	for _, command := range []*exec.Cmd{
 		compile,
 		exec.Command("docker", "build", "-t", containerName, packagePath),
-		exec.Command("docker", "run", "--rm",
-			"-v", directory+":"+containerDirectory,
-			"-v", containerName+":/root/.cache",
-			"-w", containerDirectory,
-			containerName, containerDirectory+"/"+builderPath),
+		exec.Command("docker", run...),
 	} {
 		err = tool.Run(command)
 		if err != nil {
@@ -67,7 +85,7 @@ func buildInContainer() error {
 	return nil
 }
 
-func build() error {
+func build(overlay string) error {
 	cache, err := os.UserCacheDir()
 	if err != nil {
 		return err
@@ -86,6 +104,13 @@ func build() error {
 		}
 	}
 	output := filepath.Join(work, "build")
+	if overlay != "" {
+		source, err = overlaySource(work, source, overlay)
+		if err != nil {
+			return err
+		}
+		output = filepath.Join(work, "build-local")
+	}
 	arguments := []string{
 		"-C", source, "O=" + output, "ARCH=swipterm", "LLVM=1",
 		"CLANG_TARGET_FLAGS_swipterm=aarch64-linux-gnu",
@@ -109,7 +134,98 @@ func build() error {
 	if err != nil {
 		return err
 	}
-	return tool.CopyFile(filepath.Join(source, headerPath), headerOutputPath, 0o644)
+	err = tool.CopyFile(filepath.Join(source, headerPath), headerOutputPath, 0o644)
+	if err != nil {
+		return err
+	}
+	return packageModules(output, info.ModTime().Unix())
+}
+
+func packageModules(output string, mtime int64) error {
+	release, err := os.ReadFile(filepath.Join(output, "include", "config", "kernel.release"))
+	if err != nil {
+		return err
+	}
+	kernelRelease := strings.TrimSpace(string(release))
+	staging, err := os.MkdirTemp("", "swipterm-modules")
+	if err != nil {
+		return err
+	}
+	defer os.RemoveAll(staging)
+	modules := "lib/modules/" + kernelRelease
+	directory := filepath.Join(staging, modules)
+	for _, name := range []string{"modules.builtin", "modules.builtin.modinfo"} {
+		err = tool.CopyFile(filepath.Join(output, name), filepath.Join(directory, name), 0o644)
+		if err != nil {
+			return err
+		}
+	}
+	err = os.WriteFile(filepath.Join(directory, "modules.order"), nil, 0o644)
+	if err != nil {
+		return err
+	}
+	err = tool.Run(exec.Command("depmod", "-b", staging, kernelRelease))
+	if err != nil {
+		return err
+	}
+	files, err := os.ReadDir(directory)
+	if err != nil {
+		return err
+	}
+	var entries []cpio.Entry
+	for _, name := range []string{"swipterm", "swipterm/lib", "swipterm/lib/modules", "swipterm/" + modules} {
+		entries = append(entries, cpio.Entry{Name: name, Mode: cpio.Directory | 0o755})
+	}
+	for _, file := range files {
+		data, err := os.ReadFile(filepath.Join(directory, file.Name()))
+		if err != nil {
+			return err
+		}
+		entries = append(entries, cpio.Entry{Name: "swipterm/" + modules + "/" + file.Name(), Mode: cpio.Regular | 0o644, Data: data})
+	}
+	archive, err := os.Create(modulesPath)
+	if err != nil {
+		return err
+	}
+	err = E.Errors(cpio.Write(archive, entries, mtime), archive.Close())
+	if err != nil {
+		os.Remove(modulesPath)
+	}
+	return err
+}
+
+func overlaySource(work string, base string, overlay string) (string, error) {
+	source := filepath.Join(work, "linux-local")
+	staging := source + ".next"
+	err := os.RemoveAll(staging)
+	if err != nil {
+		return "", err
+	}
+	err = tool.Run(exec.Command("cp", "-al", base, staging))
+	if err != nil {
+		return "", err
+	}
+	archive := exec.Command("tar", "-C", overlay, "--exclude=./.git", "-cf", "-", ".")
+	archive.Stderr = os.Stderr
+	extract := exec.Command("tar", "-C", staging, "-xf", "-")
+	extract.Stderr = os.Stderr
+	extract.Stdin, err = archive.StdoutPipe()
+	if err != nil {
+		return "", err
+	}
+	err = archive.Start()
+	if err != nil {
+		return "", err
+	}
+	err = E.Errors(extract.Run(), archive.Wait())
+	if err != nil {
+		return "", E.Cause(err, "overlay ", overlay)
+	}
+	err = tool.Run(exec.Command("rsync", "-rlp", "--checksum", "--delete", staging+"/", source+"/"))
+	if err != nil {
+		return "", err
+	}
+	return source, os.RemoveAll(staging)
 }
 
 func configSymbol(line string) string {

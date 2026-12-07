@@ -521,6 +521,8 @@ const void *swipterm_native_kernel(void) {
         .interrupt = kernel_interrupt,
         .preempt = kernel_preempt,
         .destroy = kernel_destroy,
+        .modules_start = swipterm_modules_start,
+        .modules_end = swipterm_modules_end,
     };
     return &kernel;
 }

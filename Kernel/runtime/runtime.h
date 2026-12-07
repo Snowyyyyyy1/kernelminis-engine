@@ -13,6 +13,9 @@ extern uint8_t image_text_end[] __asm("section$end$__TEXT$__kernel_text");
 
 int image_reset(void);
 
+extern const uint8_t swipterm_modules_start[];
+extern const uint8_t swipterm_modules_end[];
+
 // Stack switching
 
 typedef struct thread_context {

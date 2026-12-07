@@ -2413,7 +2413,8 @@ static int boot_native_machine(swipterm_runtime *rt, const swipterm_kernel *kern
     uint8_t digest[CC_SHA256_DIGEST_LENGTH];
     uint8_t *initrd = NULL;
     size_t initrd_size = 0;
-    int rc = initramfs_get(digest, NULL, 0, &initrd, &initrd_size);
+    int rc = initramfs_get(digest, kernel->modules_start, (size_t)(kernel->modules_end - kernel->modules_start), &initrd,
+                           &initrd_size);
     if (rc < 0) {
         return rc;
     }
