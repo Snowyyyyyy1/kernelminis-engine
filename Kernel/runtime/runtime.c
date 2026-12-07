@@ -462,8 +462,9 @@ static void kernel_run(void *kernel, swipterm_kernel_cpu *handle, uint32_t cpu_i
     os_unfair_lock_unlock(&instance->cpu_lock);
     swipterm_thread.cpu = NULL;
 
-    stack_t disabled = {.ss_flags = SS_DISABLE};
-    sigaltstack(&disabled, NULL);
+    // Darwin's sigaltstack rejects a stack_t smaller than MINSIGSTKSZ even with SS_DISABLE.
+    signal_stack.ss_flags = SS_DISABLE;
+    sigaltstack(&signal_stack, NULL);
     free(signal_stack.ss_sp);
     pthread_sigmask(SIG_SETMASK, &previous_mask, NULL);
 }
