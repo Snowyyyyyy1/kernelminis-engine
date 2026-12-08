@@ -41,8 +41,8 @@ type NetworkBinding struct {
 	Error        string
 }
 
-func CreateNetwork() (*Network, error) {
-	stack, err := netstack.New()
+func CreateNetwork(blockDevicePairing bool) (*Network, error) {
+	stack, err := netstack.New(blockDevicePairing)
 	if err != nil {
 		return nil, err
 	}

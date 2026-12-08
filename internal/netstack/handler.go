@@ -21,14 +21,18 @@ func (s *Stack) JudgeFlow(network uint8, source netip.AddrPort, destination neti
 		}
 		return tun.FlowVerdict{Action: tun.ActionFlow, Port: s.icmp}
 	}
+	tcp := network == uint8(header.TCPProtocolNumber)
+	accept := tun.FlowVerdict{Action: tun.ActionAccept}
+	if s.blockDevicePairing && tcp && destination.Port() >= devicePairingMinPort {
+		accept.NewInspector = newDevicePairingInspector
+	}
 	if !virtual {
-		return tun.FlowVerdict{Action: tun.ActionAccept}
+		return accept
 	}
 	if address == inet4Gateway || address == inet6Gateway {
-		tcp := network == uint8(header.TCPProtocolNumber)
 		udp := network == uint8(header.UDPProtocolNumber)
 		if (tcp || udp) && !s.mirror.hasHostListener(udp, address.Is6(), destination.Port()) && (tcp || hostServesUDP(address.Is6(), destination.Port())) {
-			return tun.FlowVerdict{Action: tun.ActionAccept}
+			return accept
 		}
 	}
 	return tun.FlowVerdict{Action: tun.ActionReject}

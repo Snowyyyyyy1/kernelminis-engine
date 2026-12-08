@@ -32,32 +32,34 @@ var (
 )
 
 type Stack struct {
-	ctx            context.Context
-	cancel         context.CancelFunc
-	network        *vmm.Network
-	tun            *tun.MemoryTun
-	stack          *tun.Go
-	icmp           *ping.Port
-	dns            *dnsResolver
-	mirror         *portMirror
-	connection     *ConnectionManager
-	outboundAccess sync.Mutex
-	closed         bool
-	loops          sync.WaitGroup
+	ctx                context.Context
+	cancel             context.CancelFunc
+	network            *vmm.Network
+	tun                *tun.MemoryTun
+	stack              *tun.Go
+	icmp               *ping.Port
+	dns                *dnsResolver
+	mirror             *portMirror
+	connection         *ConnectionManager
+	blockDevicePairing bool
+	outboundAccess     sync.Mutex
+	closed             bool
+	loops              sync.WaitGroup
 }
 
-func New() (*Stack, error) {
+func New(blockDevicePairing bool) (*Stack, error) {
 	network, err := vmm.NewNetwork()
 	if err != nil {
 		return nil, err
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	s := &Stack{
-		ctx:     ctx,
-		cancel:  cancel,
-		network: network,
-		icmp:    ping.NewPort(ctx, logger.NOP(), nil, udpTimeout),
-		dns:     &dnsResolver{ctx: ctx, queries: make(map[uint64]*dnsPendingQuery)},
+		ctx:                ctx,
+		cancel:             cancel,
+		network:            network,
+		icmp:               ping.NewPort(ctx, logger.NOP(), nil, udpTimeout),
+		dns:                &dnsResolver{ctx: ctx, queries: make(map[uint64]*dnsPendingQuery)},
+		blockDevicePairing: blockDevicePairing,
 	}
 	s.tun = tun.NewMemoryTun(tun.MemoryTunOptions{
 		MTU:             vmm.MTU,

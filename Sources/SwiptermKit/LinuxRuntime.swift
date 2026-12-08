@@ -20,6 +20,7 @@ public final class LinuxRuntime: @unchecked Sendable {
         let kernel: Kernel
         let hostname: String
         let forwarding: [LinuxPort: Bool]
+        let blocksDevicePairing: Bool
         let consoleOutput: (@Sendable (Data) -> Void)?
         let haltHandler: (@Sendable (HaltReason) -> Void)?
         let clipboard: (any LinuxClipboard)?
@@ -30,6 +31,7 @@ public final class LinuxRuntime: @unchecked Sendable {
             kernel: Kernel = .installed,
             hostname: String,
             forwarding: [LinuxPort: Bool] = [:],
+            blocksDevicePairing: Bool = false,
             consoleOutput: (@Sendable (Data) -> Void)? = nil,
             haltHandler: (@Sendable (HaltReason) -> Void)? = nil,
             clipboard: (any LinuxClipboard)? = nil
@@ -39,6 +41,7 @@ public final class LinuxRuntime: @unchecked Sendable {
             self.kernel = kernel
             self.hostname = hostname
             self.forwarding = forwarding
+            self.blocksDevicePairing = blocksDevicePairing
             self.consoleOutput = consoleOutput
             self.haltHandler = haltHandler
             self.clipboard = clipboard
@@ -202,7 +205,7 @@ public final class LinuxRuntime: @unchecked Sendable {
             clipboard: configuration.clipboard
         )
         var networkError: NSError?
-        guard let network = LibswiptermCreateNetwork(&networkError) else {
+        guard let network = LibswiptermCreateNetwork(configuration.blocksDevicePairing, &networkError) else {
             throw networkError!
         }
         for (port, enabled) in configuration.forwarding {
