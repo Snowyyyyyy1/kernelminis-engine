@@ -1,6 +1,6 @@
 /build/
 /Frameworks/
-/.build/
+.build/
 /.swiftpm/
 /Guest/build/
 /Tools/a64_check/a64_check

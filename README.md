@@ -1,3 +1,52 @@
+# kernelminis-engine
+
+The Linux engine of [KernelMinis](https://github.com/Snowyyyyyy1/KernelMinis).
+It is a modified copy of SwiptermKit by nekohasekai, distributed under the
+GNU General Public License v3 or later (see `LICENSE` and `COPYING`).
+
+**KernelMinis and this repository are not affiliated with, endorsed by, or
+supported by the authors of Swipterm or SwiptermKit.** Do not report problems
+with this engine to them. The Swift module and C symbols keep their upstream
+names (`SwiptermKit`, `swipterm_*`) only so that the code stays compatible with
+upstream; they do not name this project.
+
+## Changes from upstream
+
+Upstream base: SwiptermKit commit `3e36254` (2026-12-08). Changes, all made in
+December 2026:
+
+- **Precompiled guest code (AOT).** Guest pages recorded on macOS are compiled
+  ahead of time into the library, so common code (kernel, musl, BusyBox, Python,
+  Node and others) runs natively on iOS without a debugger-granted JIT. See
+  `Tools/aot_gen/README.md`. Files: `VMM/cpu/cpu_aot.inc` (new),
+  `VMM/cpu/cpu_fast_arm64.S`, `VMM/cpu/cpu_exec.c`, `VMM/cpu/cpu_jit.inc`,
+  `Tools/aot_gen/` (new), `Tools/minis-harness/` (new).
+- **CPU feature baseline.** The guest-visible and JIT-used CPU features are
+  pinned to an A13 (ARMv8.4) baseline so that code generated on a newer Mac runs
+  on older iPhones. `SWIPTERM_CPU_BASELINE=0` turns this off. Files:
+  `VMM/cpu/cpu_sysreg.c`, `VMM/cpu/cpu_internal.h`.
+- **Pipe standard I/O for spawned processes** and AOT statistics in the Swift
+  API. Files: `Sources/SwiptermKit/LinuxProcess.swift`,
+  `Sources/SwiptermKit/LinuxRuntime.swift`, `VMM/host/vmm_api.c`,
+  `VMM/include/CSwiptermKit/swipterm.h`, `Guest/swiptermd/proc_pty.c`,
+  `Package.swift`, `Tests/` (new).
+
+## Build
+
+```sh
+make                                   # go run ./internal/cmd/build_libswipterm
+go run ./internal/cmd/build_kernel     # needs Docker; builds the kernel framework
+```
+
+Without generated AOT tables the library builds and runs with the interpreter
+and the JIT only. To add precompiled code, follow `Tools/aot_gen/README.md`.
+Generated tables are not committed: they are hundreds of megabytes of code
+translated from third-party binaries.
+
+---
+
+The upstream README follows unchanged.
+
 <h1 align="center">SwiptermKit</h1>
 
 <p align="center">A Linux engine for iOS.</p>
