@@ -2889,6 +2889,7 @@ static void fuse_page(ir_page_t *pg, const uint32_t *targets) {
 
 #include "cpu_fast_decode.inc"
 #include "cpu_jit.inc"
+#include "cpu_aot.inc"
 
 static void decode_page(ir_page_t *pg, bool jit) {
     uint32_t targets[IR_PAGE_INSNS / 32] = {0};
@@ -2914,8 +2915,9 @@ static void decode_page(ir_page_t *pg, bool jit) {
             }
         }
         cpu_fast_decode(ir, pg);
-        ir->heat = jit && jit_classify(pg->words[i], ir, pg) != JIT_NONE ? JIT_HEAT : 0;
+        ir->heat = jit && jit_classify(pg->words[i], ir, pg) != JIT_NONE ? cpu_aot_heat() : 0;
     }
+    cpu_aot_bind(pg);
 #ifdef CPU_STATS
     atomic_fetch_add_explicit(&cpu_stats_tiles, 1, memory_order_relaxed);
 #endif

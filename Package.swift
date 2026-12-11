@@ -36,5 +36,9 @@ let package = Package(
             name: "SwiptermKernel",
             dependencies: ["SwiptermKit", "LibSwiptermKernel"]
         ),
+        .testTarget(
+            name: "SwiptermKitTests",
+            dependencies: ["SwiptermKit"]
+        ),
     ]
 )

@@ -2,6 +2,10 @@ import CSwiptermKit
 import Foundation
 
 public final class LinuxProcess: @unchecked Sendable {
+    public let standardInput: LinuxPipeWriter?
+    public let standardOutput: LinuxPipeReader?
+    public let standardError: LinuxPipeReader?
+
     public struct Configuration: Sendable {
         let executablePath: String
         let arguments: [String]
@@ -33,6 +37,7 @@ public final class LinuxProcess: @unchecked Sendable {
     public enum StandardIO: Sendable {
         case null
         case terminal(LinuxTerminal)
+        case pipe
     }
 
     public enum Termination: Hashable, Sendable {
@@ -85,6 +90,8 @@ public final class LinuxProcess: @unchecked Sendable {
     private struct Launch: Sendable {
         let handle: UnsafeSendable<OpaquePointer>
         let input: Int32
+        let output: Int32
+        let error: Int32
     }
 
     convenience init(
@@ -112,12 +119,16 @@ public final class LinuxProcess: @unchecked Sendable {
                     swipterm_stdio(kind: SWIPTERM_STDIO_NULL, terminal: nil)
                 case let .terminal(terminal):
                     swipterm_stdio(kind: SWIPTERM_STDIO_TERMINAL, terminal: terminal.handle)
+                case .pipe:
+                    swipterm_stdio(kind: SWIPTERM_STDIO_PIPE, terminal: nil)
                 }
             }
             let arguments = [configuration.executablePath] + configuration.arguments
             let environment = configuration.environment.sorted { $0.key < $1.key }.map { "\($0.key)=\($0.value)" }
             var handle: OpaquePointer?
             var input: Int32 = -1
+            var output: Int32 = -1
+            var error: Int32 = -1
             let code = withCStringArray(arguments) { argv in
                 withCStringArray(environment) { envp in
                     configuration.executablePath.withCString { path in
@@ -140,14 +151,14 @@ public final class LinuxProcess: @unchecked Sendable {
                                     shell: shell,
                                     stdio_invocation: invocationHandle?.value
                                 )
-                                return swipterm_spawn(runtimeHandle, &options, &handle, &input)
+                                return swipterm_spawn_with_pipes(runtimeHandle, &options, &handle, &input, &output, &error)
                             }
                         }
                     }
                 }
             }
             try check(code)
-            return Launch(handle: UnsafeSendable(value: handle!), input: input)
+            return Launch(handle: UnsafeSendable(value: handle!), input: input, output: output, error: error)
         }
     }
 
@@ -181,7 +192,7 @@ public final class LinuxProcess: @unchecked Sendable {
                 }
             }
             try check(code)
-            return Launch(handle: UnsafeSendable(value: handle!), input: -1)
+            return Launch(handle: UnsafeSendable(value: handle!), input: -1, output: -1, error: -1)
         }
     }
 
@@ -207,8 +218,11 @@ public final class LinuxProcess: @unchecked Sendable {
         self.state = state
         self.terminals = terminals
         handle = spawned.handle.value
-        if let source, spawned.input >= 0 {
-            let input = LinuxPipeWriter(fileDescriptor: spawned.input)
+        let input = spawned.input >= 0 ? LinuxPipeWriter(fileDescriptor: spawned.input) : nil
+        standardInput = source == nil ? input : nil
+        standardOutput = spawned.output >= 0 ? LinuxPipeReader(fileDescriptor: spawned.output) : nil
+        standardError = spawned.error >= 0 ? LinuxPipeReader(fileDescriptor: spawned.error) : nil
+        if let source, let input {
             Task {
                 while let chunk = try? await source.read() {
                     guard (try? await input.write(chunk)) != nil else { break }

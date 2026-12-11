@@ -37,6 +37,7 @@ enum {
     CONTROL_BOOT_TIMEOUT_MS = 90000,
     SHUTDOWN_TIMEOUT_SEC = 30,
     STOP_REPORT_TIMEOUT_SEC = 1,
+    SPAWN_PIPE_FLUSH_TIMEOUT_SEC = 2,
     SUSPEND_SYNC_TIMEOUT_SEC = 3,
     RECLAIM_POLL_INTERVAL_SEC = 10,
     RECLAIM_WINDOW_INTERVALS = 12,
@@ -213,6 +214,65 @@ typedef struct stream_done_signal {
     int remaining;
 } stream_done_signal_t;
 
+typedef struct stream_join {
+    pthread_mutex_t lock;
+    pthread_cond_t cond;
+    int remaining;
+    _Atomic int refcount;
+} stream_join_t;
+
+static stream_join_t *stream_join_create(int remaining) {
+    stream_join_t *join = calloc(1, sizeof(*join));
+    if (!join) {
+        return NULL;
+    }
+    pthread_mutex_init(&join->lock, NULL);
+    pthread_cond_init(&join->cond, NULL);
+    join->remaining = remaining;
+    atomic_init(&join->refcount, 1);
+    return join;
+}
+
+static void stream_join_retain(stream_join_t *join) {
+    atomic_fetch_add(&join->refcount, 1);
+}
+
+static void stream_join_release(stream_join_t *join) {
+    if (join && atomic_fetch_sub(&join->refcount, 1) == 1) {
+        pthread_mutex_destroy(&join->lock);
+        pthread_cond_destroy(&join->cond);
+        free(join);
+    }
+}
+
+static void stream_join_signal(stream_join_t *join) {
+    if (!join) {
+        return;
+    }
+    pthread_mutex_lock(&join->lock);
+    if (join->remaining > 0) {
+        join->remaining--;
+    }
+    if (join->remaining <= 0) {
+        pthread_cond_broadcast(&join->cond);
+    }
+    pthread_mutex_unlock(&join->lock);
+    stream_join_release(join);
+}
+
+static void stream_join_wait(stream_join_t *join, int timeout_sec) {
+    struct timespec deadline;
+    clock_gettime(CLOCK_REALTIME, &deadline);
+    deadline.tv_sec += timeout_sec;
+    pthread_mutex_lock(&join->lock);
+    while (join->remaining > 0) {
+        if (pthread_cond_timedwait(&join->cond, &join->lock, &deadline) == ETIMEDOUT) {
+            break;
+        }
+    }
+    pthread_mutex_unlock(&join->lock);
+}
+
 typedef struct stream_route {
     uint32_t role;
     uint64_t token;
@@ -220,6 +280,7 @@ typedef struct stream_route {
     int vsock_fd;
     stream_dir_t dir;
     swipterm_invocation *inv;
+    stream_join_t *join;
     struct stream_route *next;
 } stream_route_t;
 
@@ -259,6 +320,7 @@ struct swipterm_process {
     uint32_t proc_id;
     void *user_context;
     swipterm_terminal *terminal;
+    stream_join_t *pipe_flush;
     _Atomic int refcount;
     _Atomic bool exited;
     bool spawned;
@@ -412,6 +474,7 @@ static void resolve_ready(swipterm_runtime *rt, int status) {
 
 void swipterm_process_release(swipterm_process *proc) {
     if (proc && atomic_fetch_sub(&proc->refcount, 1) == 1) {
+        stream_join_release(proc->pipe_flush);
         pthread_mutex_destroy(&proc->rt_lock);
         free(proc);
     }
@@ -612,6 +675,7 @@ typedef struct pump_args {
     int dst_fd;
     bool shutdown_dst_wr;
     swipterm_invocation *inv;
+    stream_join_t *join;
 } pump_args_t;
 
 static void signal_invocation_flush(swipterm_invocation *inv) {
@@ -625,6 +689,11 @@ static void signal_invocation_flush(swipterm_invocation *inv) {
     }
     pthread_mutex_unlock(&inv->out_flush.lock);
     swipterm_invocation_release(inv);
+}
+
+static void signal_stream_completion(swipterm_invocation *inv, stream_join_t *join) {
+    signal_invocation_flush(inv);
+    stream_join_signal(join);
 }
 
 static void set_nonblocking(int fd) {
@@ -675,6 +744,7 @@ static void *stream_pump_thread(void *arg) {
     int dst = pa->dst_fd;
     bool shut_wr = pa->shutdown_dst_wr;
     swipterm_invocation *inv = pa->inv;
+    stream_join_t *join = pa->join;
     free(pa);
 
     set_nonblocking(dst);
@@ -686,15 +756,17 @@ static void *stream_pump_thread(void *arg) {
             continue;
         }
         if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
-            struct pollfd pfds[2] = {
+            struct pollfd pfds[3] = {
                 {.fd = src, .events = POLLIN},
                 {.fd = rt->shutdown_pipe[0], .events = POLLIN},
+                {.fd = dst, .events = 0},
             };
-            int ready = poll(pfds, 2, -1);
+            int ready = poll(pfds, 3, -1);
             if (ready < 0 && errno == EINTR) {
                 continue;
             }
-            if (ready < 0 || pfds[1].revents != 0 || atomic_load(&rt->shutting_down)) {
+            if (ready < 0 || pfds[1].revents != 0 || atomic_load(&rt->shutting_down) ||
+                (pfds[2].revents & (POLLERR | POLLHUP | POLLNVAL))) {
                 break;
             }
             continue;
@@ -709,24 +781,24 @@ static void *stream_pump_thread(void *arg) {
     close(src);
     close(dst);
 
-    signal_invocation_flush(inv);
+    signal_stream_completion(inv, join);
     worker_leave(rt);
     return NULL;
 }
 
 static void launch_stream_pump(swipterm_runtime *rt, int peer_fd, int vsock_fd, stream_dir_t dir,
-                               swipterm_invocation *inv) {
+                               swipterm_invocation *inv, stream_join_t *join) {
     if (!worker_try_enter(rt)) {
         close(peer_fd);
         close(vsock_fd);
-        signal_invocation_flush(inv);
+        signal_stream_completion(inv, join);
         return;
     }
     pump_args_t *pa = malloc(sizeof(*pa));
     if (!pa) {
         close(peer_fd);
         close(vsock_fd);
-        signal_invocation_flush(inv);
+        signal_stream_completion(inv, join);
         worker_leave(rt);
         return;
     }
@@ -741,20 +813,24 @@ static void launch_stream_pump(swipterm_runtime *rt, int peer_fd, int vsock_fd, 
         pa->shutdown_dst_wr = false;
     }
     pa->inv = inv;
+    pa->join = join;
 
     if (!spawn_detached(stream_pump_thread, pa)) {
         free(pa);
         close(peer_fd);
         close(vsock_fd);
-        signal_invocation_flush(inv);
+        signal_stream_completion(inv, join);
         worker_leave(rt);
     }
 }
 
 static bool register_stream_route(swipterm_runtime *rt, uint32_t role, uint64_t token, int peer_fd,
-                                  stream_dir_t dir, swipterm_invocation *inv) {
+                                  stream_dir_t dir, swipterm_invocation *inv, stream_join_t *join) {
     if (inv) {
         atomic_fetch_add(&inv->refcount, 1);
+    }
+    if (join) {
+        stream_join_retain(join);
     }
     pthread_mutex_lock(&rt->state_lock);
     for (stream_route_t **pp = &rt->routes; *pp; pp = &(*pp)->next) {
@@ -764,7 +840,7 @@ static bool register_stream_route(swipterm_runtime *rt, uint32_t role, uint64_t 
             *pp = r->next;
             free(r);
             pthread_mutex_unlock(&rt->state_lock);
-            launch_stream_pump(rt, peer_fd, vsock_fd, dir, inv);
+            launch_stream_pump(rt, peer_fd, vsock_fd, dir, inv, join);
             return true;
         }
     }
@@ -773,6 +849,7 @@ static bool register_stream_route(swipterm_runtime *rt, uint32_t role, uint64_t 
         if (inv) {
             swipterm_invocation_release(inv);
         }
+        stream_join_release(join);
         return false;
     }
     stream_route_t *r = calloc(1, sizeof(*r));
@@ -781,6 +858,7 @@ static bool register_stream_route(swipterm_runtime *rt, uint32_t role, uint64_t 
         if (inv) {
             swipterm_invocation_release(inv);
         }
+        stream_join_release(join);
         return false;
     }
     r->role = role;
@@ -789,6 +867,7 @@ static bool register_stream_route(swipterm_runtime *rt, uint32_t role, uint64_t 
     r->vsock_fd = -1;
     r->dir = dir;
     r->inv = inv;
+    r->join = join;
     r->next = rt->routes;
     rt->routes = r;
     pthread_mutex_unlock(&rt->state_lock);
@@ -797,6 +876,7 @@ static bool register_stream_route(swipterm_runtime *rt, uint32_t role, uint64_t 
 
 static void cancel_stream_route(swipterm_runtime *rt, uint32_t role, uint64_t token) {
     swipterm_invocation *inv = NULL;
+    stream_join_t *join = NULL;
     pthread_mutex_lock(&rt->state_lock);
     for (stream_route_t **pp = &rt->routes; *pp; pp = &(*pp)->next) {
         stream_route_t *r = *pp;
@@ -809,14 +889,13 @@ static void cancel_stream_route(swipterm_runtime *rt, uint32_t role, uint64_t to
                 close(r->vsock_fd);
             }
             inv = r->inv;
+            join = r->join;
             free(r);
             break;
         }
     }
     pthread_mutex_unlock(&rt->state_lock);
-    if (inv) {
-        signal_invocation_flush(inv);
-    }
+    signal_stream_completion(inv, join);
 }
 
 static void attach_vsock_to_route(swipterm_runtime *rt, uint32_t role, uint64_t token, int vsock_fd) {
@@ -827,10 +906,11 @@ static void attach_vsock_to_route(swipterm_runtime *rt, uint32_t role, uint64_t 
             int peer_fd = r->peer_fd;
             stream_dir_t dir = r->dir;
             swipterm_invocation *inv = r->inv;
+            stream_join_t *join = r->join;
             *pp = r->next;
             free(r);
             pthread_mutex_unlock(&rt->state_lock);
-            launch_stream_pump(rt, peer_fd, vsock_fd, dir, inv);
+            launch_stream_pump(rt, peer_fd, vsock_fd, dir, inv, join);
             return;
         }
     }
@@ -852,6 +932,52 @@ static void attach_vsock_to_route(swipterm_runtime *rt, uint32_t role, uint64_t 
     r->next = rt->routes;
     rt->routes = r;
     pthread_mutex_unlock(&rt->state_lock);
+}
+
+typedef struct process_exit_notice {
+    swipterm_runtime *rt;
+    swipterm_process *proc;
+    int32_t wait_status;
+} process_exit_notice_t;
+
+static void process_exit_notify(swipterm_runtime *rt, swipterm_process *proc, int32_t wait_status) {
+    if (rt->callbacks.process_exit) {
+        rt->callbacks.process_exit(proc->user_context, wait_status);
+    }
+    swipterm_process_release(proc);
+}
+
+static void *process_exit_notice_thread(void *arg) {
+    process_exit_notice_t *notice = arg;
+    swipterm_runtime *rt = notice->rt;
+    swipterm_process *proc = notice->proc;
+    int32_t wait_status = notice->wait_status;
+    free(notice);
+
+    bool signaled = (wait_status & 0x7f) != 0;
+    if (!signaled && proc->pipe_flush) {
+        stream_join_wait(proc->pipe_flush, SPAWN_PIPE_FLUSH_TIMEOUT_SEC);
+    }
+    process_exit_notify(rt, proc, wait_status);
+    worker_leave(rt);
+    return NULL;
+}
+
+static void dispatch_process_exit(swipterm_runtime *rt, swipterm_process *proc, int32_t wait_status) {
+    if (proc->pipe_flush && worker_try_enter(rt)) {
+        process_exit_notice_t *notice = malloc(sizeof(*notice));
+        if (notice) {
+            notice->rt = rt;
+            notice->proc = proc;
+            notice->wait_status = wait_status;
+            if (spawn_detached(process_exit_notice_thread, notice)) {
+                return;
+            }
+            free(notice);
+        }
+        worker_leave(rt);
+    }
+    process_exit_notify(rt, proc, wait_status);
 }
 
 static void terminal_run_pty_stream(swipterm_terminal *t, int vsock_fd) {
@@ -1293,16 +1419,16 @@ static void handle_cmd_start(swipterm_runtime *rt, uint32_t req_id, const uint8_
     pthread_cond_init(&inv->out_flush.cond, NULL);
     inv->out_flush.remaining = 2;
 
-    if (!register_stream_route(rt, SWIPTERMD_STREAM_CMD_IN, stream_token, sp_in[1], STREAM_DIR_GUEST_TO_HOST, NULL)) {
+    if (!register_stream_route(rt, SWIPTERMD_STREAM_CMD_IN, stream_token, sp_in[1], STREAM_DIR_GUEST_TO_HOST, NULL, NULL)) {
         close(sp_in[1]);
     }
-    if (!register_stream_route(rt, SWIPTERMD_STREAM_CMD_OUT, stream_token, sp_out[1], STREAM_DIR_HOST_TO_GUEST, inv)) {
+    if (!register_stream_route(rt, SWIPTERMD_STREAM_CMD_OUT, stream_token, sp_out[1], STREAM_DIR_HOST_TO_GUEST, inv, NULL)) {
         close(sp_out[1]);
         pthread_mutex_lock(&inv->out_flush.lock);
         inv->out_flush.remaining--;
         pthread_mutex_unlock(&inv->out_flush.lock);
     }
-    if (!register_stream_route(rt, SWIPTERMD_STREAM_CMD_ERR, stream_token, sp_err[1], STREAM_DIR_HOST_TO_GUEST, inv)) {
+    if (!register_stream_route(rt, SWIPTERMD_STREAM_CMD_ERR, stream_token, sp_err[1], STREAM_DIR_HOST_TO_GUEST, inv, NULL)) {
         close(sp_err[1]);
         pthread_mutex_lock(&inv->out_flush.lock);
         inv->out_flush.remaining--;
@@ -1733,10 +1859,7 @@ static void handle_guest_frame(swipterm_runtime *rt, const swiptermd_frame_hdr_t
                 pthread_mutex_unlock(&term->lock);
                 terminal_release_internal(term);
             }
-            if (rt->callbacks.process_exit) {
-                rt->callbacks.process_exit(proc->user_context, wait_status);
-            }
-            swipterm_process_release(proc);
+            dispatch_process_exit(rt, proc, wait_status);
         }
         break;
     }
@@ -2786,7 +2909,7 @@ void swipterm_shutdown(swipterm_runtime *rt) {
         routes = r->next;
         if (r->peer_fd >= 0) close(r->peer_fd);
         if (r->vsock_fd >= 0) close(r->vsock_fd);
-        if (r->inv) signal_invocation_flush(r->inv);
+        signal_stream_completion(r->inv, r->join);
         free(r);
     }
     while (processes) {
@@ -3044,7 +3167,8 @@ static void terminal_unclaim(swipterm_terminal *term) {
 }
 
 static int launch_process(swipterm_runtime *rt, uint16_t opcode, uint32_t proc_id, swipterm_terminal *term,
-                          void *context, const uint8_t *req, uint32_t req_len, swipterm_process **process_out) {
+                          void *context, const uint8_t *req, uint32_t req_len, stream_join_t *pipe_flush,
+                          swipterm_process **process_out) {
     swipterm_process *proc = calloc(1, sizeof(*proc));
     if (!proc) {
         terminal_unclaim(term);
@@ -3057,6 +3181,10 @@ static int launch_process(swipterm_runtime *rt, uint16_t opcode, uint32_t proc_i
     if (term) {
         atomic_fetch_add(&term->refcount, 1);
         proc->terminal = term;
+    }
+    if (pipe_flush) {
+        stream_join_retain(pipe_flush);
+        proc->pipe_flush = pipe_flush;
     }
     atomic_init(&proc->refcount, 2);
 
@@ -3129,8 +3257,33 @@ static int launch_process(swipterm_runtime *rt, uint16_t opcode, uint32_t proc_i
     return 0;
 }
 
-int swipterm_spawn(swipterm_runtime *rt, const swipterm_spawn_options *options,
-                   swipterm_process **process_out, int *input_fd_out) {
+static int spawn_pipe_route(swipterm_runtime *rt, uint32_t role, stream_dir_t dir, stream_join_t *join,
+                            int *fd_out, uint64_t *token_out) {
+    int sp[2];
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, sp) != 0) {
+        return -LINUX_ENOMEM;
+    }
+    int capacity = 256 * 1024;
+    for (int i = 0; i < 2; i++) {
+        (void)setsockopt(sp[i], SOL_SOCKET, SO_SNDBUF, &capacity, sizeof(capacity));
+        (void)setsockopt(sp[i], SOL_SOCKET, SO_RCVBUF, &capacity, sizeof(capacity));
+        (void)setsockopt(sp[i], SOL_SOCKET, SO_NOSIGPIPE, &(int){1}, sizeof(int));
+        (void)fcntl(sp[i], F_SETFD, FD_CLOEXEC);
+    }
+    uint64_t token = atomic_fetch_add(&rt->next_token, 1) + 1;
+    if (!register_stream_route(rt, role, token, sp[1], dir, NULL, join)) {
+        close(sp[0]);
+        close(sp[1]);
+        return -LINUX_ENOMEM;
+    }
+    *fd_out = sp[0];
+    *token_out = token;
+    return 0;
+}
+
+static int swipterm_spawn_internal(swipterm_runtime *rt, const swipterm_spawn_options *options,
+                                   swipterm_process **process_out, int *input_fd_out, int *output_fd_out,
+                                   int *error_fd_out) {
     if (!rt || !options || !options->path || !process_out || !input_fd_out || options->argc > UINT32_MAX) {
         return -LINUX_EINVAL;
     }
@@ -3139,6 +3292,12 @@ int swipterm_spawn(swipterm_runtime *rt, const swipterm_spawn_options *options,
     }
 
     *input_fd_out = -1;
+    if (output_fd_out) {
+        *output_fd_out = -1;
+    }
+    if (error_fd_out) {
+        *error_fd_out = -1;
+    }
 
     uint32_t argc32 = options->argv ? (uint32_t)options->argc : 0;
     uint32_t envc = rpc_cstr_list_count(options->envp);
@@ -3151,15 +3310,31 @@ int swipterm_spawn(swipterm_runtime *rt, const swipterm_spawn_options *options,
         return -LINUX_EINVAL;
     }
 
+    bool pipe_stdio[3] = {options->stdio_invocation != NULL, false, false};
     swipterm_terminal *used_term = NULL;
-    for (int i = 0; i < 3 && !options->stdio_invocation; i++) {
-        if (options->stdio[i].kind == SWIPTERM_STDIO_TERMINAL) {
-            swipterm_terminal *t = options->stdio[i].terminal;
-            if (!t || (used_term && used_term != t)) {
+    if (!options->stdio_invocation) {
+        for (int i = 0; i < 3; i++) {
+            switch (options->stdio[i].kind) {
+            case SWIPTERM_STDIO_NULL:
+                break;
+            case SWIPTERM_STDIO_PIPE:
+                pipe_stdio[i] = true;
+                break;
+            case SWIPTERM_STDIO_TERMINAL: {
+                swipterm_terminal *t = options->stdio[i].terminal;
+                if (!t || (used_term && used_term != t)) {
+                    return -LINUX_EINVAL;
+                }
+                used_term = t;
+                break;
+            }
+            default:
                 return -LINUX_EINVAL;
             }
-            used_term = t;
         }
+    }
+    if ((pipe_stdio[1] && !output_fd_out) || (pipe_stdio[2] && !error_fd_out)) {
+        return -LINUX_EINVAL;
     }
     if (used_term) {
         int claim = terminal_claim(used_term);
@@ -3168,29 +3343,39 @@ int swipterm_spawn(swipterm_runtime *rt, const swipterm_spawn_options *options,
         }
     }
 
-    uint64_t input_token = 0;
-    int input_fd = -1;
+    int output_pipe_count = (pipe_stdio[1] ? 1 : 0) + (pipe_stdio[2] ? 1 : 0);
+    stream_join_t *pipe_flush = NULL;
+    if (output_pipe_count > 0) {
+        pipe_flush = stream_join_create(output_pipe_count);
+        if (!pipe_flush) {
+            terminal_unclaim(used_term);
+            return -LINUX_ENOMEM;
+        }
+    }
+
+    static const uint32_t stdio_roles[3] = {
+        SWIPTERMD_STREAM_STDIO_IN,
+        SWIPTERMD_STREAM_STDIO_OUT,
+        SWIPTERMD_STREAM_STDIO_ERR,
+    };
+    static const stream_dir_t stdio_dirs[3] = {
+        STREAM_DIR_HOST_TO_GUEST,
+        STREAM_DIR_GUEST_TO_HOST,
+        STREAM_DIR_GUEST_TO_HOST,
+    };
+    int pipe_fds[3] = {-1, -1, -1};
+    uint64_t tokens[3] = {0, 0, 0};
     uint8_t *req_buf = malloc(req_size);
     int rc = req_buf ? 0 : -LINUX_ENOMEM;
-    if (rc == 0 && options->stdio_invocation) {
-        int sp[2];
-        if (socketpair(AF_UNIX, SOCK_STREAM, 0, sp) != 0) {
-            rc = -LINUX_ENOMEM;
-        } else {
-            int capacity = 256 * 1024;
-            (void)setsockopt(sp[0], SOL_SOCKET, SO_SNDBUF, &capacity, sizeof(capacity));
-            for (int j = 0; j < 2; j++) {
-                (void)setsockopt(sp[j], SOL_SOCKET, SO_NOSIGPIPE, &(int){1}, sizeof(int));
-                (void)fcntl(sp[j], F_SETFD, FD_CLOEXEC);
+    if (rc == 0) {
+        for (int i = 0; i < 3; i++) {
+            if (!pipe_stdio[i]) {
+                continue;
             }
-            uint64_t token = atomic_fetch_add(&rt->next_token, 1) + 1;
-            if (register_stream_route(rt, SWIPTERMD_STREAM_STDIO_IN, token, sp[1], STREAM_DIR_HOST_TO_GUEST, NULL)) {
-                input_token = token;
-                input_fd = sp[0];
-            } else {
-                close(sp[0]);
-                close(sp[1]);
-                rc = -LINUX_ENOMEM;
+            rc = spawn_pipe_route(rt, stdio_roles[i], stdio_dirs[i], i == 0 ? NULL : pipe_flush,
+                                  &pipe_fds[i], &tokens[i]);
+            if (rc < 0) {
+                break;
             }
         }
     }
@@ -3198,14 +3383,16 @@ int swipterm_spawn(swipterm_runtime *rt, const swipterm_spawn_options *options,
     if (rc == 0) {
         uint8_t stdio_mode[3] = {SWIPTERMD_STDIO_NULL, SWIPTERMD_STDIO_NULL, SWIPTERMD_STDIO_NULL};
         uint32_t stdio_pty_id[3] = {0, 0, 0};
-        uint64_t tokens[3] = {input_token, 0, 0};
         if (options->stdio_invocation) {
             stdio_mode[0] = SWIPTERMD_STDIO_PIPE;
-        }
-        for (int i = 0; i < 3 && !options->stdio_invocation; i++) {
-            if (options->stdio[i].kind == SWIPTERM_STDIO_TERMINAL) {
-                stdio_mode[i] = SWIPTERMD_STDIO_PTY;
-                stdio_pty_id[i] = options->stdio[i].terminal->pty_id;
+        } else {
+            for (int i = 0; i < 3; i++) {
+                if (pipe_stdio[i]) {
+                    stdio_mode[i] = SWIPTERMD_STDIO_PIPE;
+                } else if (options->stdio[i].kind == SWIPTERM_STDIO_TERMINAL) {
+                    stdio_mode[i] = SWIPTERMD_STDIO_PTY;
+                    stdio_pty_id[i] = options->stdio[i].terminal->pty_id;
+                }
             }
         }
         uint32_t proc_id = atomic_fetch_add(&rt->next_proc_id, 1) + 1;
@@ -3217,19 +3404,44 @@ int swipterm_spawn(swipterm_runtime *rt, const swipterm_spawn_options *options,
                                 options->path, options->working_directory,
                                 options->argv, argc32, options->envp, envc);
         rc = launch_process(rt, SWIPTERMD_OP_DISK_SPAWN, proc_id, used_term, options->context, req_buf,
-                            (uint32_t)w.len, process_out);
+                            (uint32_t)w.len, pipe_flush, process_out);
     } else {
         terminal_unclaim(used_term);
     }
     free(req_buf);
+    stream_join_release(pipe_flush);
 
     if (rc < 0) {
-        if (input_fd >= 0) close(input_fd);
-        if (input_token != 0) cancel_stream_route(rt, SWIPTERMD_STREAM_STDIO_IN, input_token);
+        for (int i = 0; i < 3; i++) {
+            if (pipe_fds[i] >= 0) {
+                close(pipe_fds[i]);
+            }
+            if (tokens[i] != 0) {
+                cancel_stream_route(rt, stdio_roles[i], tokens[i]);
+            }
+        }
         return rc;
     }
-    *input_fd_out = input_fd;
+
+    *input_fd_out = pipe_fds[0];
+    if (output_fd_out) {
+        *output_fd_out = pipe_fds[1];
+    }
+    if (error_fd_out) {
+        *error_fd_out = pipe_fds[2];
+    }
     return 0;
+}
+
+int swipterm_spawn(swipterm_runtime *rt, const swipterm_spawn_options *options,
+                   swipterm_process **process_out, int *input_fd_out) {
+    return swipterm_spawn_internal(rt, options, process_out, input_fd_out, NULL, NULL);
+}
+
+int swipterm_spawn_with_pipes(swipterm_runtime *rt, const swipterm_spawn_options *options,
+                              swipterm_process **process_out, int *input_fd_out, int *output_fd_out,
+                              int *error_fd_out) {
+    return swipterm_spawn_internal(rt, options, process_out, input_fd_out, output_fd_out, error_fd_out);
 }
 
 int swipterm_login(swipterm_runtime *rt, const swipterm_login_options *options, swipterm_process **process_out) {
@@ -3260,7 +3472,7 @@ int swipterm_login(swipterm_runtime *rt, const swipterm_login_options *options, 
         swiptermd_enc_login_req(&w, proc_id, options->terminal->pty_id, user, working_directory, command,
                                 options->envp, envc);
         rc = launch_process(rt, SWIPTERMD_OP_LOGIN, proc_id, options->terminal, options->context,
-                            req_buf, (uint32_t)w.len, process_out);
+                            req_buf, (uint32_t)w.len, NULL, process_out);
     }
     free(req_buf);
     return rc;

@@ -1,6 +1,7 @@
 #include "cpu_internal.h"
 #include "generated/a64_sysreg_gen.inc"
 
+#include <stdlib.h>
 #include <sys/sysctl.h>
 
 enum : uint64_t {
@@ -91,6 +92,16 @@ uint32_t cpu_host_features(void) {
         size_t size = sizeof(present);
         if (sysctlbyname("hw.optional.armv8_crc32", &present, &size, nullptr, 0) == 0 && present) {
             features |= CPU_HOST_FEAT_CRC32;
+        }
+        /* Pin the feature set to what every supported iPhone (A13 and later) has. Two reasons.
+         * (1) Precompiled blocks (cpu_aot.inc) are made on a Mac and run on a phone; one that uses
+         * an instruction the phone lacks (a newer Mac has CSSC, BF16, I8MM) would crash it.
+         * (2) The guest reads these bits through its ID registers and Linux patches its kernel text
+         * and picks library code by them, so the same guest code must come out on every host for
+         * precompiled blocks to match. SWIPTERM_CPU_BASELINE=0 turns the pin off. */
+        const char *pin = getenv("SWIPTERM_CPU_BASELINE");
+        if (pin == nullptr || pin[0] != '0') {
+            features &= CPU_FEATURE_BASELINE | (1U << 31);
         }
         atomic_store_explicit(&cached, features, memory_order_relaxed);
     }

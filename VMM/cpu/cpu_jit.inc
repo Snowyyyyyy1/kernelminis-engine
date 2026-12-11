@@ -1,3 +1,5 @@
+static void cpu_aot_record(const ir_page_t *pg, uint32_t index);
+
 enum : uint32_t {
     JIT_BLOCK_INSNS = 64,
     JIT_CODE_WORDS = 16384,
@@ -132,6 +134,28 @@ typedef struct jit_work {
     uint32_t chunk_end;
 } jit_work_t;
 
+/* AOT emission: every branch that leaves the block is recorded as a relocation
+ * instead of being resolved against the live arena address. */
+typedef enum jit_reloc_kind : uint8_t {
+    JIT_RELOC_FAST,
+    JIT_RELOC_SYMBOL,
+    JIT_RELOC_BLOCK,
+} jit_reloc_kind_t;
+
+typedef enum jit_reloc_symbol : uint8_t {
+    JIT_SYM_TIMER_TICKS,
+    JIT_SYM_WFE_NOTIFY_WRITE,
+    JIT_SYM_FP_ENTER_GUEST_SLOW,
+    JIT_SYM_COUNT,
+} jit_reloc_symbol_t;
+
+typedef struct jit_reloc {
+    uint32_t word;
+    uint32_t value;
+    jit_reloc_kind_t kind;
+    bool link;
+} jit_reloc_t;
+
 typedef struct jit {
     jit_work_t *w;
     ir_page_t *pg;
@@ -157,6 +181,10 @@ typedef struct jit {
     uint32_t vused;
     uint32_t head;
     jit_regs_t head_regs;
+    bool aot;
+    jit_reloc_t *relocs;
+    uint32_t nrelocs;
+    uint32_t reloc_cap;
 } jit_t;
 
 typedef struct jit_fields {
@@ -460,7 +488,45 @@ static void jit_add_imm(jit_t *j, uint32_t rd, uint32_t rn, int64_t imm) {
     }
 }
 
+static void jit_aot_jump(jit_t *j, uintptr_t target, bool link) {
+    if (target == j->rx && !link) {
+        intptr_t delta = (intptr_t)target - (intptr_t)(j->rx + (uintptr_t)j->n * 4U);
+        jit_emit(j, A_B((int32_t)(delta >> 2)));
+        return;
+    }
+    static const uintptr_t symbols[JIT_SYM_COUNT] = {
+        [JIT_SYM_TIMER_TICKS] = (uintptr_t)vmm_timer_ticks,
+        [JIT_SYM_WFE_NOTIFY_WRITE] = (uintptr_t)vmm_vcpu_wfe_notify_write,
+        [JIT_SYM_FP_ENTER_GUEST_SLOW] = (uintptr_t)cpu_fp_enter_guest_slow,
+    };
+    jit_reloc_t reloc = {.word = j->n, .link = link};
+    for (uint32_t s = 0; s < JIT_SYM_COUNT; ++s) {
+        if (symbols[s] == target) {
+            reloc.kind = JIT_RELOC_SYMBOL;
+            reloc.value = s;
+            goto found;
+        }
+    }
+    reloc.kind = JIT_RELOC_FAST;
+    reloc.value = (uint32_t)(target - cpu_fast_base());
+    if (target < cpu_fast_base() || target - cpu_fast_base() >= (1U << 24)) {
+        j->overflow = true;
+        return;
+    }
+found:
+    if (j->nrelocs == j->reloc_cap) {
+        j->overflow = true;
+        return;
+    }
+    j->relocs[j->nrelocs++] = reloc;
+    jit_emit(j, link ? A_BL(0) : A_B(0));
+}
+
 static void jit_jump(jit_t *j, uintptr_t target, bool link) {
+    if (j->aot) {
+        jit_aot_jump(j, target, link);
+        return;
+    }
     intptr_t delta = (intptr_t)target - (intptr_t)(j->rx + (uintptr_t)j->n * 4U);
     if (delta >= -(1LL << 27) && delta < (1LL << 27)) {
         jit_emit(j, link ? A_BL((int32_t)(delta >> 2)) : A_B((int32_t)(delta >> 2)));
@@ -2060,7 +2126,7 @@ static void jit_mrs(jit_t *j, uint32_t word) {
     if (kind == JIT_SR_CNTVCT || kind == JIT_SR_CNTPCT) {
         jit_el0_check(j, CPU_CNTKCTL, kind == JIT_SR_CNTVCT ? 1 : 0);
         uint32_t base = kind == JIT_SR_CNTVCT ? CPU_CNTV_BASE : CPU_CNTP_BASE;
-        if (vmm_timer_native()) {
+        if (!j->aot && vmm_timer_native()) {
             uint32_t data = jit_reg(j, rt, false, false);
             jit_interp(j, FAST_cntvct_read, true);
             jit_emit(j, A_LDRX(X_TMP, X_CPU, base));
@@ -2424,6 +2490,7 @@ static uint32_t jit_pass(jit_t *j) {
     j->stubs = 0;
     j->fixups = 0;
     j->sites = 0;
+    j->nrelocs = 0;
     j->overflow = false;
     j->fp = 0;
     j->clock = 0;
@@ -2900,6 +2967,9 @@ static uint32_t jit_build(cpu_pool_t *pool, vcpu_t *self, ir_insn_t *ir) {
             __atomic_store_n(&ir->heat, JIT_REHEAT, __ATOMIC_RELAXED);
         }
         os_unfair_lock_unlock(&jp->lock);
+        if (offset != 0) {
+            cpu_aot_record(pg, j.start);
+        }
         return offset;
     }
     return 0;

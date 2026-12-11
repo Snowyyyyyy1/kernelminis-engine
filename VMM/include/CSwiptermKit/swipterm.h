@@ -121,6 +121,27 @@ bool swipterm_jit_is_enabled(void);
 void swipterm_jit_set_enabled(bool enabled);
 bool swipterm_jit_prepare(char **error_message);
 
+/* Ahead-of-time translated blocks linked into the image. They need no executable memory. */
+bool swipterm_aot_is_enabled(void);
+void swipterm_aot_set_enabled(bool enabled);
+/* 0: no table linked, 1: in use, 2: made by a different emitter and ignored. */
+int swipterm_aot_table_state(void);
+void swipterm_aot_get_stats(uint64_t *table_pages, uint64_t *table_blocks, uint64_t *decoded_pages,
+                            uint64_t *bound_pages, uint64_t *bound_blocks, uint64_t *jit_blocks);
+
+typedef struct swipterm_aot_gen_stats {
+    uint64_t pages_recorded;
+    uint64_t blocks_recorded;
+    uint64_t pages_emitted;
+    uint64_t blocks_emitted;
+    uint64_t blocks_skipped;
+    uint64_t code_bytes;
+} swipterm_aot_gen_stats_t;
+
+/* Offline: turn recorded JIT pages and blocks into assembler inputs for cpu_fast_arm64.S. */
+int swipterm_aot_generate(const char *const *record_paths, size_t record_count, const char *out_dir,
+                          swipterm_aot_gen_stats_t *stats);
+
 int swipterm_root_kernels(const char *root_path, char ***releases_out, size_t *count_out);
 void swipterm_free_strings(char **strings, size_t count);
 int swipterm_root_read(const char *root_path, const char *path, void **data_out, size_t *size_out);
@@ -137,6 +158,7 @@ void swipterm_reclaim_memory(swipterm_runtime *runtime);
 typedef enum {
     SWIPTERM_STDIO_NULL = 0,
     SWIPTERM_STDIO_TERMINAL = 1,
+    SWIPTERM_STDIO_PIPE = 2,
 } swipterm_stdio_kind;
 
 typedef struct {
@@ -160,6 +182,9 @@ typedef struct {
 
 int swipterm_spawn(swipterm_runtime *runtime, const swipterm_spawn_options *options,
                    swipterm_process **process_out, int *input_fd_out);
+int swipterm_spawn_with_pipes(swipterm_runtime *runtime, const swipterm_spawn_options *options,
+                              swipterm_process **process_out, int *input_fd_out, int *output_fd_out,
+                              int *error_fd_out);
 
 typedef struct {
     swipterm_terminal *terminal;

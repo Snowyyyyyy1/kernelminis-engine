@@ -96,6 +96,46 @@ public final class LinuxRuntime: @unchecked Sendable {
         set { swipterm_jit_set_enabled(newValue) }
     }
 
+    /// Blocks translated ahead of time and linked into the image. They need no executable memory,
+    /// so they work whether or not the JIT is prepared.
+    public static var isAOTEnabled: Bool {
+        get { swipterm_aot_is_enabled() }
+        set { swipterm_aot_set_enabled(newValue) }
+    }
+
+    public struct AOTStatistics: Sendable {
+        /// Pages and blocks linked into this build.
+        public let tablePages: UInt64
+        public let tableBlocks: UInt64
+        /// Guest code pages decoded so far in this process, and how many of them got AOT blocks.
+        public let decodedPages: UInt64
+        public let boundPages: UInt64
+        public let boundBlocks: UInt64
+        /// Blocks the run-time JIT compiled. With AOT on this counts hot code the table did not cover.
+        public let jitBlocks: UInt64
+    }
+
+    /// Whether the linked AOT table matches this build's emitter.
+    public enum AOTTableState: Sendable { case none, active, rejected }
+
+    public static var aotTableState: AOTTableState {
+        switch swipterm_aot_table_state() {
+        case 1: return .active
+        case 2: return .rejected
+        default: return .none
+        }
+    }
+
+    public static var aotStatistics: AOTStatistics {
+        var tablePages: UInt64 = 0, tableBlocks: UInt64 = 0, decodedPages: UInt64 = 0
+        var boundPages: UInt64 = 0, boundBlocks: UInt64 = 0, jitBlocks: UInt64 = 0
+        swipterm_aot_get_stats(&tablePages, &tableBlocks, &decodedPages, &boundPages, &boundBlocks, &jitBlocks)
+        return AOTStatistics(
+            tablePages: tablePages, tableBlocks: tableBlocks, decodedPages: decodedPages,
+            boundPages: boundPages, boundBlocks: boundBlocks, jitBlocks: jitBlocks
+        )
+    }
+
     /// On iOS the process must be attached to a debugger that answers `brk #0xf00d` (`x16 = 1` prepares the region,
     /// `x16 = 0` detaches), and the debugger is asked to detach before this returns.
     public static func prepareJIT() throws {

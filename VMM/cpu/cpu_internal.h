@@ -791,6 +791,14 @@ enum : uint32_t {
     CPU_HOST_FEAT_CRC32 = 1U << CPU_HOST_INDEX_CRC32,
 };
 
+/* Features of A13 (ARMv8.4): the least capable chip that runs the supported iOS. A newer host does
+ * not expose more (see cpu_host_features). FlagM2, FRINTTS, BF16, I8MM and CSSC are left out. */
+#define CPU_FEATURE_BASELINE                                                                          \
+    (CPU_HOST_FEAT_AES | CPU_HOST_FEAT_DotProd | CPU_HOST_FEAT_FCMA | CPU_HOST_FEAT_FHM |           \
+     CPU_HOST_FEAT_FlagM | CPU_HOST_FEAT_FP16 | CPU_HOST_FEAT_JSCVT | CPU_HOST_FEAT_LRCPC |         \
+     CPU_HOST_FEAT_LSE | CPU_HOST_FEAT_LSE2 | CPU_HOST_FEAT_RDM | CPU_HOST_FEAT_SHA1 |              \
+     CPU_HOST_FEAT_SHA256 | CPU_HOST_FEAT_SHA3 | CPU_HOST_FEAT_SHA512 | CPU_HOST_FEAT_CRC32)
+
 uint32_t cpu_host_features(void);
 bool vcpu_check_interrupts(vcpu_t *cpu);
 void vmm_handle_psci(vcpu_t *cpu);

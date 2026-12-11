@@ -73,6 +73,7 @@ typedef struct proc_entry {
     uint32_t process_id;
     pid_t outer_pid;
     pid_t helper_pid;
+    bool signal_process_group;
     int exit_fd;
     ev_node_t exit_ev;
     uint32_t bound_pty_ids[3];
@@ -992,6 +993,7 @@ static int launch(const launch_spec_t *spec, launch_target_t *target) {
         proc->process_id = spec->process_id;
         proc->outer_pid = (pid_t)sync_msg.outer_pid;
         proc->helper_pid = helper_pid;
+        proc->signal_process_group = primary_pts < 0;
         proc->exit_fd = exit_pipe[0];
         proc->exit_handler = spec->exit_handler;
         proc->sandbox = spec->sandbox;
@@ -1152,6 +1154,9 @@ void proc_handle_signal(uint32_t req_id, const uint8_t *body, uint32_t len) {
         ctrl_send_err_reply(SWIPTERMD_OP_PROCESS_SIGNAL, req_id, -ESRCH);
         return;
     }
-    int err = kill(proc->outer_pid, sig) < 0 ? -errno : 0;
+    pid_t target = proc->outer_pid;
+    if (proc->signal_process_group && (sig == SIGTERM || sig == SIGKILL))
+        target = -target;
+    int err = kill(target, sig) < 0 ? -errno : 0;
     ctrl_send_err_reply(SWIPTERMD_OP_PROCESS_SIGNAL, req_id, err);
 }

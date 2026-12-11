@@ -2342,6 +2342,14 @@ EXCLUSIVE_STORE stlxr64, casal, x, 8
 
 .cfi_endproc
 
+/* AOT blocks sit after the interpreter in the same section, so their branches to the
+ * interpreter handlers resolve at assembly time and block offsets stay below 2^32. */
+#if __has_include("generated/aot_blocks.inc")
+.text
+.p2align 4
+#include "generated/aot_blocks.inc"
+#endif
+
 .section __TEXT,__const
 .p2align 2
 .globl _cpu_pt_offsets
@@ -2378,5 +2386,40 @@ _cpu_fast_offsets:
 #define FAST_LANE(op) FAST_OFFSETS op, b_off, b_post, b_postr, h_off, h_post, h_postr, \
                       s_off, s_post, s_postr, d_off, d_post, d_postr
 #include "cpu_fast_ops.inc"
+
+#if __has_include("generated/aot_table.inc")
+#include "generated/aot_table.inc"
+#else
+.p2align 3
+.globl _cpu_aot_pages
+.private_extern _cpu_aot_pages
+_cpu_aot_pages:
+.quad 0,0,0
+.globl _cpu_aot_blocks
+.private_extern _cpu_aot_blocks
+_cpu_aot_blocks:
+.long 0,0
+.p2align 2
+.globl _cpu_aot_page_count
+.private_extern _cpu_aot_page_count
+_cpu_aot_page_count:
+.long 0
+.globl _cpu_aot_block_count
+.private_extern _cpu_aot_block_count
+_cpu_aot_block_count:
+.long 0
+#endif
+
+/* The emitter ABI the table was made with (aot_abi() in cpu_aot.inc). Missing: 0, which a build
+ * with a non-empty table treats as a mismatch. */
+#if __has_include("generated/aot_abi.inc")
+#include "generated/aot_abi.inc"
+#else
+.p2align 2
+.globl _cpu_aot_abi
+.private_extern _cpu_aot_abi
+_cpu_aot_abi:
+.long 0
+#endif
 
 .subsections_via_symbols
