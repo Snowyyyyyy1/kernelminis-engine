@@ -52,6 +52,18 @@ and runs with the interpreter and the JIT only. To add precompiled code, follow
 `Tools/aot_gen/README.md`. Generated tables are not committed: they are hundreds
 of megabytes of code translated from third-party binaries.
 
+### Released frameworks
+
+The release workflow publishes `LibSwipterm.xcframework.zip` with an AOT table
+recorded in CI. That table is machine code translated from the guest programs
+the recording runs: the Linux kernel of the `kernel.*` release, and the Alpine
+Linux 3.21 packages that `Tools/aot_gen/make_record_root.sh` installs (musl,
+BusyBox, zlib, Python, Node.js, OpenSSL, SQLite and others), each under its own
+license. Their corresponding source is the Alpine 3.21 source of those package
+versions (https://gitlab.alpinelinux.org/alpine/aports, branch `3.21-stable`)
+and, for the kernel, `internal/cmd/build_kernel`. The package list of each
+recording is printed in the workflow log.
+
 ---
 
 The upstream README follows unchanged.

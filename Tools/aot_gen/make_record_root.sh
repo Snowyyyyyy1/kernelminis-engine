@@ -24,5 +24,4 @@ SWIPTERM_AOT=0 "$harness" --command-timeout 3600 exec-file "$root" "set -e
 apk add -q $apk $extra
 pip install -q --break-system-packages $pip
 npm i -g --no-audit --no-fund $npm
-apk info -v | sort > /root/record-root-packages.txt
-wc -l < /root/record-root-packages.txt"
+apk info -v | sort"
