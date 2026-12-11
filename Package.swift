@@ -12,11 +12,13 @@ let package = Package(
     targets: [
         .binaryTarget(
             name: "LibSwipterm",
-            path: "Frameworks/LibSwipterm.xcframework"
+            url: "https://github.com/Snowyyyyyy1/kernelminis-engine/releases/download/binary.22817bf3266d/LibSwipterm.xcframework.zip",
+            checksum: "0af678b186ca2e9202d490de96f5e3d243f0372003174d18732d500b1c625655"
         ),
         .binaryTarget(
             name: "LibSwiptermKernel",
-            path: "Frameworks/LibSwiptermKernel.xcframework"
+            url: "https://github.com/Snowyyyyyy1/kernelminis-engine/releases/download/binary.22817bf3266d/LibSwiptermKernel.xcframework.zip",
+            checksum: "856a4f1295e6a1327d965096ade9f19e4286ef3ab2bcf877881d4a338f225cd7"
         ),
         .target(
             name: "CSwiptermKit",
