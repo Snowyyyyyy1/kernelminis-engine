@@ -18,7 +18,9 @@ December 2026:
 - **Precompiled guest code (AOT).** Guest pages recorded on macOS are compiled
   ahead of time into the library, so common code (kernel, musl, BusyBox, Python,
   Node and others) runs natively on iOS without a debugger-granted JIT. See
-  `Tools/aot_gen/README.md`. Files: `VMM/cpu/cpu_aot.inc` (new),
+  `Tools/aot_gen/README.md`. Blocks are position independent and also bind by
+  content on pages with no exact match, so updated packages keep most of their
+  precompiled code. Files: `VMM/cpu/cpu_aot.inc` (new),
   `VMM/cpu/cpu_fast_arm64.S`, `VMM/cpu/cpu_exec.c`, `VMM/cpu/cpu_jit.inc`,
   `Tools/aot_gen/` (new), `Tools/minis-harness/` (new).
 - **CPU feature baseline.** The guest-visible and JIT-used CPU features are
@@ -30,6 +32,12 @@ December 2026:
   `Sources/SwiptermKit/LinuxRuntime.swift`, `VMM/host/vmm_api.c`,
   `VMM/include/CSwiptermKit/swipterm.h`, `Guest/swiptermd/proc_pty.c`,
   `Package.swift`, `Tests/` (new).
+- **Release workflow.** `.github/workflows/release.yml` publishes the guest and
+  kernel artifacts to this repository (the kernel is mirrored from upstream when
+  its inputs are unchanged) and records the AOT corpus on a macOS runner before
+  it builds the frameworks. Files: `.github/workflows/release.yml`,
+  `internal/artifact/artifact.go`, `Tools/aot_gen/record.env`,
+  `Tools/aot_gen/make_record_root.sh`.
 
 ## Build
 
@@ -38,10 +46,11 @@ make                                   # go run ./internal/cmd/build_libswipterm
 go run ./internal/cmd/build_kernel     # needs Docker; builds the kernel framework
 ```
 
-Without generated AOT tables the library builds and runs with the interpreter
-and the JIT only. To add precompiled code, follow `Tools/aot_gen/README.md`.
-Generated tables are not committed: they are hundreds of megabytes of code
-translated from third-party binaries.
+`make` downloads the guest and kernel artifacts of the matching tags from this
+repository's releases with `gh`. Without generated AOT tables the library builds
+and runs with the interpreter and the JIT only. To add precompiled code, follow
+`Tools/aot_gen/README.md`. Generated tables are not committed: they are hundreds
+of megabytes of code translated from third-party binaries.
 
 ---
 

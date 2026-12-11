@@ -7,6 +7,11 @@ on:
         description: "Package version to publish. Empty derives <latest major.minor>.<UTC YYYYMMDD><NN> (NN: that day's revision, 01 first); pass one to move major or minor."
         required: false
         type: string
+      publish-binary:
+        description: "Publish the frameworks and the package version. Off: build, record and test only (guest and kernel releases are still published)."
+        required: false
+        type: boolean
+        default: true
 
 permissions:
   contents: write
@@ -94,12 +99,28 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v5
 
+      # The kernel inputs are upstream's own, so its release of the same tag holds the same build.
+      - name: Mirror Upstream Kernel
+        id: mirror
+        run: |
+          if gh release download "$KERNEL_TAG" -R "$UPSTREAM" --pattern vmlinux --pattern host.h --pattern modules.cpio --dir mirror; then
+            mkdir -p build/asm
+            mv mirror/vmlinux mirror/modules.cpio build/
+            mv mirror/host.h build/asm/
+            echo "mirrored=true" >> "$GITHUB_OUTPUT"
+          fi
+        env:
+          KERNEL_TAG: ${{ needs.resolve.outputs.kernel-tag }}
+          UPSTREAM: swipt-automation/SwiptermKit
+
       - name: Setup Go
+        if: steps.mirror.outputs.mirrored != 'true'
         uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
 
       - name: Cache Kernel Build
+        if: steps.mirror.outputs.mirrored != 'true'
         uses: actions/cache@v4
         with:
           path: |
@@ -110,6 +131,7 @@ jobs:
             kernel-${{ runner.os }}-${{ runner.arch }}-
 
       - name: Install Dependencies
+        if: steps.mirror.outputs.mirrored != 'true'
         run: |
           missing=()
           for cmd in bc bison clang depmod flex ld.lld llvm-ar make perl python3 ccache; do
@@ -122,6 +144,7 @@ jobs:
           echo "/usr/lib/ccache" >> "$GITHUB_PATH"
 
       - name: Build Kernel
+        if: steps.mirror.outputs.mirrored != 'true'
         run: go run ./internal/cmd/build_kernel
 
       - name: Publish Kernel
@@ -138,7 +161,7 @@ jobs:
       - kernel
     if: ${{ always() && needs.resolve.result == 'success' && (needs.guest.result == 'success' || needs.guest.result == 'skipped') && (needs.kernel.result == 'success' || needs.kernel.result == 'skipped') }}
     runs-on: macos-26
-    timeout-minutes: 60
+    timeout-minutes: 240
     steps:
       - name: Checkout
         uses: actions/checkout@v5
@@ -173,10 +196,38 @@ jobs:
           gh release download "$KERNEL_TAG" --pattern modules.cpio --dir build &
           p4=$!
           wait "$p1" && wait "$p2" && wait "$p3" && wait "$p4"
+          rm -rf build/generated
           go run ./internal/cmd/build_libswipterm
         env:
           GUEST_TAG: ${{ needs.resolve.outputs.guest-tag }}
           KERNEL_TAG: ${{ needs.resolve.outputs.kernel-tag }}
+
+      # Record the OpenMinis AOJIT training workloads with the JIT, generate the AOT table and rebuild
+      # the library with it (Tools/aot_gen/README.md). Pins: Tools/aot_gen/record.env.
+      - name: Record AOT Corpus
+        if: needs.resolve.outputs.binary-exists != 'true'
+        run: |
+          . Tools/aot_gen/record.env
+          work="$RUNNER_TEMP/aot"
+          mkdir -p "$work"
+          curl -fsSL -o "$work/minirootfs.tar.gz" "$ALPINE_MINIROOTFS_URL"
+          echo "$ALPINE_MINIROOTFS_SHA256  $work/minirootfs.tar.gz" | shasum -a 256 -c
+          git init -q "$work/ish"
+          git -C "$work/ish" remote add origin "$AOJIT_REPOSITORY"
+          git -C "$work/ish" sparse-checkout set benchmark/aojit
+          git -C "$work/ish" fetch -q --depth 1 --filter=blob:none origin "$AOJIT_COMMIT"
+          git -C "$work/ish" checkout -q FETCH_HEAD
+          Tools/minis-harness/build.sh
+          Tools/aot_gen/make_record_root.sh "$work/root" "$work/minirootfs.tar.gz" "$work/ish/benchmark/aojit/images.json"
+          OPENMINIS_AOJIT_GUEST="$work/ish/benchmark/aojit/guest" Tools/aot_gen/record_suite.sh "$work/root" "$work/record.bin"
+          Tools/aot_gen/apply.sh "$work/record.bin" | tee "$work/aot_gen.txt"
+          go run ./internal/cmd/build_libswipterm
+          # The holdout cases run with the new table and no JIT, as on a phone without a debugger.
+          Tools/minis-harness/build.sh
+          MINIS_HARNESS_JIT=0 AOT_SUITE_MODE=holdout SWIPTERM_AOT=1 OPENMINIS_AOJIT_GUEST="$work/ish/benchmark/aojit/guest" \
+            Tools/aot_gen/record_suite.sh "$work/root" - | tee "$work/holdout.txt"
+          grep -q 'aot: enabled=true table=[1-9]' "$work/holdout.txt"
+          { echo '### AOT'; echo '```'; cat "$work/aot_gen.txt"; grep -a 'cases-total\|aot:' "$work/holdout.txt"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Download Binary
         if: needs.resolve.outputs.binary-exists == 'true'
@@ -198,7 +249,7 @@ jobs:
           wait "$p1" && wait "$p2" && wait "$p3"
 
       - name: Publish Binary
-        if: needs.resolve.outputs.binary-exists != 'true'
+        if: needs.resolve.outputs.binary-exists != 'true' && inputs.publish-binary
         run: |
           gh release create "$BINARY_TAG" build/LibSwipterm.xcframework.zip build/LibSwiptermKernel.xcframework.zip \
             --target "$GITHUB_SHA" --title "$BINARY_TAG" --notes "LibSwipterm $(git rev-parse --short HEAD)" --prerelease
@@ -206,6 +257,7 @@ jobs:
           BINARY_TAG: ${{ needs.resolve.outputs.binary-tag }}
 
       - name: Publish
+        if: inputs.publish-binary
         run: |
           go run ./internal/cmd/release manifest -repository "$GITHUB_REPOSITORY" -binary-tag "$BINARY_TAG"
           git diff Package.swift
@@ -216,7 +268,7 @@ jobs:
           git commit -m "release: $VERSION"
           git push origin "HEAD:refs/tags/$VERSION"
           gh release create "$VERSION" --verify-tag --title "$VERSION" \
-            --notes "SwiptermKit $VERSION ($BINARY_TAG)"
+            --notes "kernelminis-engine $VERSION ($BINARY_TAG)"
         env:
           VERSION: ${{ needs.resolve.outputs.version }}
           BINARY_TAG: ${{ needs.resolve.outputs.binary-tag }}

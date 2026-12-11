@@ -1,6 +1,6 @@
 /**
  * [INPUT]: depends on process arguments and HarnessRunner.
- * [OUTPUT]: provides HarnessInvocation parsing and dispatch.
+ * [OUTPUT]: provides HarnessInvocation parsing and dispatch (boot-test, mount-test, exec-file, make-root).
  * [POS]: command-line interface definition of the MinisHarness executable.
  * [PROTOCOL]: Update this header on change, then check CLAUDE.md
  */
@@ -24,6 +24,7 @@ enum HarnessCommand {
     case bootTest(root: URL)
     case mountTest(root: URL, hostDirectory: URL)
     case execFile(root: URL, shellCommand: String)
+    case makeRoot(root: URL, layers: [URL])
 }
 
 struct HarnessInvocation {
@@ -41,6 +42,10 @@ struct HarnessInvocation {
           Run one shell command through /bin/sh -c and print captured output.
           Prefer quoting the command as one argument. Multiple trailing arguments
           are joined with spaces for convenience.
+
+      make-root <root> <layer.tar[.gz]>...
+          Write a new root image from tar layers, the first one at the bottom
+          (for example an Alpine minirootfs). <root> must not exist.
 
     Options:
       --boot-timeout <seconds>     Readiness timeout, default 30.
@@ -108,6 +113,11 @@ struct HarnessInvocation {
                 throw .usage("exec-file requires a non-empty shell command")
             }
             command = .execFile(root: absoluteFileURL(rest[0]), shellCommand: shellCommand)
+        case "make-root":
+            guard rest.count >= 2 else {
+                throw .usage("make-root requires <root> and at least one <layer>")
+            }
+            command = .makeRoot(root: absoluteFileURL(rest[0]), layers: rest.dropFirst().map(absoluteFileURL))
         case "help":
             throw .help
         default:
@@ -126,6 +136,8 @@ struct HarnessInvocation {
             return try await runner.mountTest(root: root, hostDirectory: hostDirectory)
         case let .execFile(root, shellCommand):
             return try await runner.execFile(root: root, shellCommand: shellCommand)
+        case let .makeRoot(root, layers):
+            return try await runner.makeRoot(root: root, layers: layers)
         }
     }
 }
