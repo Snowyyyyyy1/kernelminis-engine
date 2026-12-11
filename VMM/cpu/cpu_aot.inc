@@ -10,10 +10,15 @@
  *             writes build/generated/aot_blocks.inc and aot_table.inc.
  *   bind:     decode_page() looks the page up by content hash and points the matching
  *             instructions' fast_offset at the linked blocks, as pool_relink does for JIT blocks.
+ *             A page with no exact match is searched block by block (family match): a block
+ *             binds wherever its own instructions recur, so code that a package update moved
+ *             inside the page or to another page still runs natively. SWIPTERM_AOT_FAMILY=0
+ *             turns the family match off.
  *
- * A block is keyed by (page content hash, el, world, traps, index). It depends on nothing
- * else: guest addresses are derived from X_VA at run time. The quarter (see aot_page_key)
- * is part of the key because the 16K-granule sibling links depend on it.
+ * AOT blocks are position-independent (jit_ir_at, jit_pc_rel in cpu_jit.inc): they address IR
+ * entries and guest PCs relative to their entry, link to no other block and use no 16K sibling
+ * link. A block therefore depends only on its own instruction words and (el, world, traps), and
+ * on its in-page branch targets staying inside the page, which bounds how far it may move.
  *
  * [PROTOCOL]: Update this header on change, then check CLAUDE.md
  */
@@ -38,19 +43,39 @@ typedef struct cpu_aot_block {
     uint32_t offset;
 } cpu_aot_block_t;
 
+/* One block for the family match, sorted by (head, traps, el_world, start). */
+typedef struct cpu_aot_family {
+    uint32_t head;      /* aot_head_hash of the first AOT_FAMILY_HEAD words */
+    uint32_t traps;
+    uint64_t body;      /* aot_body_hash of all `len` words */
+    uint32_t offset;    /* code, relative to cpu_fast_base() */
+    uint16_t start;     /* recorded index */
+    uint8_t len;        /* guest instructions the block covers */
+    uint8_t el_world;   /* el | world << 4 */
+    int16_t dmin;       /* allowed moves, in instructions */
+    int16_t dmax;
+    uint32_t reserved;
+} cpu_aot_family_t;
+
 static_assert(sizeof(cpu_aot_page_t) == 24);
 static_assert(sizeof(cpu_aot_block_t) == 8);
+static_assert(sizeof(cpu_aot_family_t) == 32);
 
 extern const cpu_aot_page_t cpu_aot_pages[];
 extern const cpu_aot_block_t cpu_aot_blocks[];
 extern const uint32_t cpu_aot_page_count;
 extern const uint32_t cpu_aot_block_count;
 extern const uint32_t cpu_aot_abi;   /* aot_abi() of the emitter that made the table; 0 when there is none */
+extern const cpu_aot_family_t cpu_aot_family[];
+extern const uint32_t cpu_aot_family_count;
+extern const uint8_t cpu_aot_family_bits[];   /* AOT_FAMILY_BITS-bit filter over head hashes */
 
 enum : uint32_t {
     AOT_RECORD_PAGE = 1,
     AOT_RECORD_BLOCK = 2,
     AOT_CODE_LIMIT = 100U << 20,
+    AOT_FAMILY_HEAD = 4,          /* a block shorter than this has no family entry */
+    AOT_FAMILY_BITS = 1U << 20,
 };
 
 static const char aot_record_magic[8] = {'S', 'W', 'A', 'O', 'T', '0', '0', '1'};
@@ -84,13 +109,32 @@ static int aot_key_cmp(const aot_key_t *a, const aot_key_t *b) {
     return 0;
 }
 
-/* With a 16K guest granule the emitter links a tile to its three siblings, so the code depends
- * on the tile's position inside its 16K page (bits 12-13 of the physical address). That position
- * is fixed by the file offset for file-backed code and by the load address for the kernel. */
+/* AOT code does not depend on the page's position inside a 16K page, so the quarter is always 0.
+ * The field stays so that records made before that change still parse; aot_gen_read clears it. */
 static aot_key_t aot_page_key(const ir_page_t *pg) {
-    uint16_t quarter = (pg->traps & CPU_TRAP_GRANULE_16K) != 0 ? (uint16_t)((pg->pa_page >> 12) & 3U) : 0;
-    return (aot_key_t){.hash = pg->hash, .el = pg->el, .world = pg->world, .quarter = quarter,
-                       .traps = pg->traps};
+    return (aot_key_t){.hash = pg->hash, .el = pg->el, .world = pg->world, .quarter = 0, .traps = pg->traps};
+}
+
+static uint64_t aot_mix(uint64_t h, uint64_t v) {
+    h ^= v + 0x9E3779B97F4A7C15ULL + (h << 6) + (h >> 2);
+    h *= 0xFF51AFD7ED558CCDULL;
+    return h ^ (h >> 32);
+}
+
+static uint32_t aot_head_hash(const uint32_t *words) {
+    uint64_t h = 0x243F6A8885A308D3ULL;
+    for (uint32_t i = 0; i < AOT_FAMILY_HEAD; ++i) {
+        h = aot_mix(h, words[i]);
+    }
+    return (uint32_t)(h ^ (h >> 32));
+}
+
+static uint64_t aot_body_hash(const uint32_t *words, uint32_t len) {
+    uint64_t h = aot_mix(0x13198A2E03707344ULL, len);
+    for (uint32_t i = 0; i < len; ++i) {
+        h = aot_mix(h, words[i]);
+    }
+    return h;
 }
 
 /* ---- ABI ---- */
@@ -98,7 +142,7 @@ static aot_key_t aot_page_key(const ir_page_t *pg) {
 /* Bump when the emitter's output for the same guest words changes without a layout change (a new
  * instruction sequence, another register convention). The table records the ABI it was generated
  * with; a build whose emitter disagrees ignores the table instead of running stale code. */
-#define AOT_CODE_VERSION 1U
+#define AOT_CODE_VERSION 2U   /* 2: position-independent blocks, no block links, family table */
 
 /* Fingerprint of everything the emitted code bakes in: the version above, the guest-state layout
  * macros of cpu_fast_layout.h (offsets into vcpu, icache, page, IR), the block size and the host
@@ -194,6 +238,9 @@ static _Atomic uint64_t cpu_aot_decoded_pages;
 static _Atomic uint64_t cpu_aot_bound_pages;
 static _Atomic uint64_t cpu_aot_bound_blocks;
 static _Atomic uint64_t cpu_aot_jit_blocks;   /* blocks the run-time JIT had to compile */
+static _Atomic uint64_t cpu_aot_family_pages;  /* pages with no exact match that bound blocks by content */
+static _Atomic uint64_t cpu_aot_family_blocks;
+static bool cpu_aot_family_enabled = true;      /* SWIPTERM_AOT_FAMILY=0: exact page matches only */
 static pthread_once_t cpu_aot_env_once = PTHREAD_ONCE_INIT;
 
 static void cpu_aot_read_env(void) {
@@ -201,6 +248,8 @@ static void cpu_aot_read_env(void) {
     if (value != NULL && value[0] == '0') {
         atomic_store_explicit(&cpu_aot_enabled, false, memory_order_relaxed);
     }
+    value = getenv("SWIPTERM_AOT_FAMILY");
+    cpu_aot_family_enabled = value == NULL || value[0] != '0';
 }
 
 bool swipterm_aot_is_enabled(void) {
@@ -235,6 +284,15 @@ void swipterm_aot_get_stats(uint64_t *table_pages, uint64_t *table_blocks, uint6
     }
 }
 
+void swipterm_aot_get_family_stats(uint64_t *pages, uint64_t *blocks) {
+    if (pages != NULL) {
+        *pages = atomic_load_explicit(&cpu_aot_family_pages, memory_order_relaxed);
+    }
+    if (blocks != NULL) {
+        *blocks = atomic_load_explicit(&cpu_aot_family_blocks, memory_order_relaxed);
+    }
+}
+
 /* 0 = no table, 1 = usable, 2 = made by another emitter (ignored) */
 static _Atomic int cpu_aot_state_value;
 
@@ -249,6 +307,50 @@ int swipterm_aot_table_state(void) {
 
 static bool cpu_aot_table_usable(void) {
     return swipterm_aot_table_state() == 1;
+}
+
+/* Family match: bind each recorded block wherever its exact instruction words occur in this page,
+ * within the move its in-page branches allow. The filter rejects almost every index with one
+ * bit test; a candidate is confirmed by the hash of all its words. */
+static void cpu_aot_bind_family(ir_page_t *pg) {
+    uint32_t count = cpu_aot_family_count;
+    if (count == 0 || !cpu_aot_family_enabled) {
+        return;
+    }
+    uint8_t el_world = (uint8_t)(pg->el | (pg->world << 4));
+    uint64_t bound = 0;
+    for (uint32_t i = 0; i + AOT_FAMILY_HEAD <= IR_PAGE_INSNS; ++i) {
+        uint32_t head = aot_head_hash(&pg->words[i]);
+        uint32_t bit = head & (AOT_FAMILY_BITS - 1U);
+        if ((cpu_aot_family_bits[bit >> 3] & (1U << (bit & 7U))) == 0) {
+            continue;
+        }
+        uint32_t lo = 0, hi = count;
+        while (lo < hi) {
+            uint32_t mid = lo + (hi - lo) / 2U;
+            if (cpu_aot_family[mid].head < head) {
+                lo = mid + 1U;
+            } else {
+                hi = mid;
+            }
+        }
+        for (uint32_t e = lo; e < count && cpu_aot_family[e].head == head; ++e) {
+            const cpu_aot_family_t *f = &cpu_aot_family[e];
+            int32_t move = (int32_t)i - (int32_t)f->start;
+            if (f->traps != pg->traps || f->el_world != el_world || move < f->dmin || move > f->dmax ||
+                i + f->len > IR_PAGE_INSNS || aot_body_hash(&pg->words[i], f->len) != f->body) {
+                continue;
+            }
+            pg->insns[i].fast_offset = f->offset;
+            pg->insns[i].heat = 0;
+            ++bound;
+            break;
+        }
+    }
+    if (bound != 0) {
+        atomic_fetch_add_explicit(&cpu_aot_family_pages, 1, memory_order_relaxed);
+        atomic_fetch_add_explicit(&cpu_aot_family_blocks, bound, memory_order_relaxed);
+    }
 }
 
 static void cpu_aot_bind(ir_page_t *pg) {
@@ -282,6 +384,7 @@ static void cpu_aot_bind(ir_page_t *pg) {
             hi = mid;
         }
     }
+    cpu_aot_bind_family(pg);
 }
 
 /* ---- heat ---- */
@@ -336,12 +439,6 @@ static void aot_record_init(void) {
     aot_rec.fp = fp;
     atomic_store_explicit(&aot_rec.on, true, memory_order_relaxed);
     atexit(aot_record_close);
-}
-
-static uint64_t aot_mix(uint64_t h, uint64_t v) {
-    h ^= v + 0x9E3779B97F4A7C15ULL + (h << 6) + (h >> 2);
-    h *= 0xFF51AFD7ED558CCDULL;
-    return h ^ (h >> 32);
 }
 
 static uint64_t aot_key_id(const aot_key_t *key, uint64_t tag) {
@@ -420,6 +517,8 @@ typedef struct aot_gen_wanted {
 
 typedef struct aot_gen_block {
     uint32_t index;
+    uint32_t end;
+    int16_t dmin, dmax;
     uint32_t nwords;
     uint32_t *words;
     jit_reloc_t *relocs;
@@ -451,6 +550,40 @@ static int aot_reloc_sort(const void *a, const void *b) {
     return x->word < y->word ? -1 : (x->word > y->word ? 1 : 0);
 }
 
+typedef struct aot_gen_family {
+    cpu_aot_family_t f;
+    uint32_t id;   /* label of the block's code */
+} aot_gen_family_t;
+
+static int aot_family_sort(const void *a, const void *b) {
+    const cpu_aot_family_t *x = &((const aot_gen_family_t *)a)->f, *y = &((const aot_gen_family_t *)b)->f;
+    if (x->head != y->head) {
+        return x->head < y->head ? -1 : 1;
+    }
+    if (x->traps != y->traps) {
+        return x->traps < y->traps ? -1 : 1;
+    }
+    if (x->el_world != y->el_world) {
+        return x->el_world < y->el_world ? -1 : 1;
+    }
+    return x->start < y->start ? -1 : (x->start > y->start ? 1 : 0);
+}
+
+/* How far a block may move: it must stay inside the page, and every branch target it compiled as
+ * in-page (an IR index) must stay inside the page too. Targets it compiled as out-of-page go
+ * through cross_probe, which also handles a target that lands in the same page. */
+static void aot_gen_moves(const jit_t *j, int16_t *dmin, int16_t *dmax) {
+    int32_t lo = -(int32_t)j->start;
+    int32_t hi = (int32_t)IR_PAGE_INSNS - (int32_t)j->end;
+    if (j->inpage_hi >= 0) {
+        lo = lo > -(j->inpage_lo / 4) ? lo : -(j->inpage_lo / 4);
+        int32_t up = (VMM_PAGE_SIZE - 4 - j->inpage_hi) / 4;
+        hi = hi < up ? hi : up;
+    }
+    *dmin = (int16_t)lo;
+    *dmax = (int16_t)hi;
+}
+
 static bool aot_gen_read(aot_gen_t *g, const char *path) {
     FILE *fp = fopen(path, "rb");
     if (fp == NULL) {
@@ -470,6 +603,7 @@ static bool aot_gen_read(aot_gen_t *g, const char *path) {
         if (fread(&key, sizeof(key), 1, fp) != 1) {
             break;
         }
+        key.quarter = 0;
         if (tag == AOT_RECORD_PAGE) {
             if (g->npages == g->cap_pages) {
                 g->cap_pages = g->cap_pages == 0 ? 1024 : g->cap_pages * 2U;
@@ -505,8 +639,7 @@ static void aot_gen_free_block(aot_gen_block_t *block) {
 }
 
 /* Emits one block as assembler text. Block ids are global and name the labels. */
-static void aot_gen_write_block(FILE *out, uint32_t id, const aot_gen_block_t *block, const uint32_t *ids,
-                                uint32_t id_base) {
+static void aot_gen_write_block(FILE *out, uint32_t id, const aot_gen_block_t *block) {
     fprintf(out, ".p2align 4\nLaot_%u:\n", id);
     uint32_t next = 0;
     uint32_t run = 0;
@@ -520,8 +653,6 @@ static void aot_gen_write_block(FILE *out, uint32_t id, const aot_gen_block_t *b
             const char *op = r->link ? "bl" : "b";
             if (r->kind == JIT_RELOC_FAST) {
                 fprintf(out, "%s Lcpu_fast_base+0x%x\n", op, r->value);
-            } else if (r->kind == JIT_RELOC_BLOCK) {
-                fprintf(out, "%s Laot_%u\n", op, ids[r->value] + id_base);
             } else {
                 static const char *const names[JIT_SYM_COUNT] = {
                     [JIT_SYM_TIMER_TICKS] = "_vmm_timer_ticks",
@@ -591,6 +722,8 @@ int swipterm_aot_generate(const char *const *record_paths, size_t record_count, 
     size_t table_pages_len = 0, table_blocks_len = 0;
     FILE *pages_mem = open_memstream(&table_pages_text, &table_pages_len);
     FILE *blocks_mem = open_memstream(&table_blocks_text, &table_blocks_len);
+    aot_gen_family_t *family = NULL;
+    size_t nfamily = 0, cap_family = 0;
     size_t w_start = 0;
     bool full = false;
     for (size_t p = 0; p < g.npages && !full; ++p) {
@@ -615,8 +748,6 @@ int swipterm_aot_generate(const char *const *record_paths, size_t record_count, 
         }
         size_t nwant = w_end - w_start;
         aot_gen_block_t *blocks = calloc(nwant, sizeof(*blocks));
-        uint32_t *block_of = calloc(IR_PAGE_INSNS, sizeof(*block_of));
-        memset(block_of, 0xFF, IR_PAGE_INSNS * sizeof(*block_of));
         uint32_t nblocks = 0;
         for (size_t k = w_start; k < w_end; ++k) {
             uint32_t index = g.wanted[k].index;
@@ -630,35 +761,17 @@ int swipterm_aot_generate(const char *const *record_paths, size_t record_count, 
                 ++local.blocks_skipped;
                 continue;
             }
-            aot_gen_block_t *b = &blocks[nblocks];
+            aot_gen_block_t *b = &blocks[nblocks++];
             b->index = index;
+            b->end = j.end;
+            aot_gen_moves(&j, &b->dmin, &b->dmax);
             b->nwords = words;
             b->words = malloc(words * sizeof(uint32_t));
             memcpy(b->words, work->code, words * sizeof(uint32_t));
             b->nrelocs = j.nrelocs;
-            b->relocs = malloc((j.nrelocs + j.sites + 1U) * sizeof(jit_reloc_t));
+            b->relocs = malloc((j.nrelocs + 1U) * sizeof(jit_reloc_t));
             memcpy(b->relocs, relocs, j.nrelocs * sizeof(jit_reloc_t));
-            for (uint32_t s = 0; s < j.sites; ++s) {
-                b->relocs[b->nrelocs++] = (jit_reloc_t){.word = work->sites[s].site, .value = work->sites[s].stub,
-                                                        .kind = JIT_RELOC_BLOCK};
-            }
-            block_of[index] = nblocks++;
-        }
-        /* Chain sites to the sibling blocks that exist; a missing sibling keeps the NOP. */
-        for (uint32_t b = 0; b < nblocks; ++b) {
-            uint32_t kept = 0;
-            for (uint32_t r = 0; r < blocks[b].nrelocs; ++r) {
-                jit_reloc_t rel = blocks[b].relocs[r];
-                if (rel.kind == JIT_RELOC_BLOCK) {
-                    if (rel.value >= IR_PAGE_INSNS || block_of[rel.value] == UINT32_MAX) {
-                        continue;
-                    }
-                    rel.value = block_of[rel.value];
-                }
-                blocks[b].relocs[kept++] = rel;
-            }
-            blocks[b].nrelocs = kept;
-            qsort(blocks[b].relocs, kept, sizeof(jit_reloc_t), aot_reloc_sort);
+            qsort(b->relocs, b->nrelocs, sizeof(jit_reloc_t), aot_reloc_sort);
         }
         uint64_t page_bytes = 0;
         for (uint32_t b = 0; b < nblocks; ++b) {
@@ -668,13 +781,27 @@ int swipterm_aot_generate(const char *const *record_paths, size_t record_count, 
             full = true;
         } else if (nblocks != 0) {
             uint32_t base = next_id;
-            uint32_t ids[IR_PAGE_INSNS];
             for (uint32_t b = 0; b < nblocks; ++b) {
-                ids[b] = b;
-            }
-            for (uint32_t b = 0; b < nblocks; ++b) {
-                aot_gen_write_block(blocks_out, base + b, &blocks[b], ids, base);
+                aot_gen_write_block(blocks_out, base + b, &blocks[b]);
                 fprintf(blocks_mem, ".long %u\n.long Laot_%u-Lcpu_fast_base\n", blocks[b].index, base + b);
+                uint32_t len = blocks[b].end - blocks[b].index;
+                if (len < AOT_FAMILY_HEAD) {
+                    continue;
+                }
+                if (nfamily == cap_family) {
+                    cap_family = cap_family == 0 ? 4096 : cap_family * 2U;
+                    family = realloc(family, cap_family * sizeof(*family));
+                }
+                family[nfamily++] = (aot_gen_family_t){
+                    .f = {.head = aot_head_hash(&src->words[blocks[b].index]),
+                          .traps = src->key.traps,
+                          .body = aot_body_hash(&src->words[blocks[b].index], len),
+                          .start = (uint16_t)blocks[b].index,
+                          .len = (uint8_t)len,
+                          .el_world = (uint8_t)(src->key.el | (src->key.world << 4)),
+                          .dmin = blocks[b].dmin,
+                          .dmax = blocks[b].dmax},
+                    .id = base + b};
             }
             fprintf(pages_mem, ".quad 0x%016llx\n.byte %u,%u\n.short %u\n.long %u,%u,%u\n",
                     (unsigned long long)src->key.hash, src->key.el, src->key.world, src->key.quarter,
@@ -688,7 +815,6 @@ int swipterm_aot_generate(const char *const *record_paths, size_t record_count, 
             aot_gen_free_block(&blocks[b]);
         }
         free(blocks);
-        free(block_of);
         w_start = w_end;
     }
     fclose(pages_mem);
@@ -704,6 +830,28 @@ int swipterm_aot_generate(const char *const *record_paths, size_t record_count, 
             emitted_pages);
     fprintf(table_out, ".globl _cpu_aot_block_count\n.private_extern _cpu_aot_block_count\n_cpu_aot_block_count:\n.long %u\n",
             total_blocks);
+    qsort(family, nfamily, sizeof(*family), aot_family_sort);
+    uint8_t *bits = calloc(AOT_FAMILY_BITS / 8U, 1);
+    fprintf(table_out, ".p2align 3\n.globl _cpu_aot_family\n.private_extern _cpu_aot_family\n_cpu_aot_family:\n");
+    for (size_t i = 0; i < nfamily; ++i) {
+        const cpu_aot_family_t *f = &family[i].f;
+        uint32_t bit = f->head & (AOT_FAMILY_BITS - 1U);
+        bits[bit >> 3] |= (uint8_t)(1U << (bit & 7U));
+        fprintf(table_out, ".long %u,%u\n.quad 0x%016llx\n.long Laot_%u-Lcpu_fast_base\n.short %u\n.byte %u,%u\n.short %d,%d\n.long 0\n",
+                f->head, f->traps, (unsigned long long)f->body, family[i].id, f->start, f->len, f->el_world, f->dmin,
+                f->dmax);
+    }
+    fprintf(table_out, ".quad 0,0,0,0\n.p2align 2\n.globl _cpu_aot_family_count\n.private_extern _cpu_aot_family_count\n_cpu_aot_family_count:\n.long %zu\n",
+            nfamily);
+    fprintf(table_out, ".globl _cpu_aot_family_bits\n.private_extern _cpu_aot_family_bits\n_cpu_aot_family_bits:\n");
+    for (uint32_t i = 0; i < AOT_FAMILY_BITS / 8U; i += 8U) {
+        uint64_t v;
+        memcpy(&v, &bits[i], sizeof(v));
+        fprintf(table_out, ".quad 0x%llx\n", (unsigned long long)v);
+    }
+    free(bits);
+    free(family);
+    local.family_blocks = nfamily;
     fclose(blocks_out);
     fclose(table_out);
     char abi_path[1024];

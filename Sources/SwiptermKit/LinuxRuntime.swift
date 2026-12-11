@@ -113,6 +113,10 @@ public final class LinuxRuntime: @unchecked Sendable {
         public let boundBlocks: UInt64
         /// Blocks the run-time JIT compiled. With AOT on this counts hot code the table did not cover.
         public let jitBlocks: UInt64
+        /// Pages with no exact match that still got blocks, matched by their instructions
+        /// (code a package update moved), and how many blocks that bound.
+        public let familyPages: UInt64
+        public let familyBlocks: UInt64
     }
 
     /// Whether the linked AOT table matches this build's emitter.
@@ -129,10 +133,13 @@ public final class LinuxRuntime: @unchecked Sendable {
     public static var aotStatistics: AOTStatistics {
         var tablePages: UInt64 = 0, tableBlocks: UInt64 = 0, decodedPages: UInt64 = 0
         var boundPages: UInt64 = 0, boundBlocks: UInt64 = 0, jitBlocks: UInt64 = 0
+        var familyPages: UInt64 = 0, familyBlocks: UInt64 = 0
         swipterm_aot_get_stats(&tablePages, &tableBlocks, &decodedPages, &boundPages, &boundBlocks, &jitBlocks)
+        swipterm_aot_get_family_stats(&familyPages, &familyBlocks)
         return AOTStatistics(
             tablePages: tablePages, tableBlocks: tableBlocks, decodedPages: decodedPages,
-            boundPages: boundPages, boundBlocks: boundBlocks, jitBlocks: jitBlocks
+            boundPages: boundPages, boundBlocks: boundBlocks, jitBlocks: jitBlocks,
+            familyPages: familyPages, familyBlocks: familyBlocks
         )
     }
 

@@ -139,7 +139,6 @@ typedef struct jit_work {
 typedef enum jit_reloc_kind : uint8_t {
     JIT_RELOC_FAST,
     JIT_RELOC_SYMBOL,
-    JIT_RELOC_BLOCK,
 } jit_reloc_kind_t;
 
 typedef enum jit_reloc_symbol : uint8_t {
@@ -181,7 +180,10 @@ typedef struct jit {
     uint32_t vused;
     uint32_t head;
     jit_regs_t head_regs;
-    bool aot;
+    bool aot;            /* emit for the AOT table: relocations, no chain sites, position-independent */
+    uint32_t end;        /* one past the last guest instruction the block covers */
+    int32_t inpage_lo;   /* lowest and highest page offset of a branch target compiled as in-page */
+    int32_t inpage_hi;
     jit_reloc_t *relocs;
     uint32_t nrelocs;
     uint32_t reloc_cap;
@@ -211,6 +213,9 @@ static inline uint32_t A_SUBWI(uint32_t rd, uint32_t rn, uint32_t imm) {
 }
 static inline uint32_t A_ADDR(uint32_t rd, uint32_t rn, uint32_t rm, uint32_t lsl) {
     return 0x8B000000U | (rm << 16) | (lsl << 10) | (rn << 5) | rd;
+}
+static inline uint32_t A_ADDR_LSR(uint32_t rd, uint32_t rn, uint32_t rm, uint32_t lsr) {
+    return 0x8B400000U | (rm << 16) | (lsr << 10) | (rn << 5) | rd;
 }
 static inline uint32_t A_SUBR(uint32_t rd, uint32_t rn, uint32_t rm) {
     return 0xCB000000U | (rm << 16) | (rn << 5) | rd;
@@ -485,6 +490,34 @@ static void jit_add_imm(jit_t *j, uint32_t rd, uint32_t rn, int64_t imm) {
     if (magnitude & 0xFFFU) {
         uint32_t low = (uint32_t)(magnitude & 0xFFFU);
         jit_emit(j, imm < 0 ? A_SUBI(rd, rn, low, 0) : A_ADDI(rd, rn, low, 0));
+    }
+}
+
+/* Position-independent addressing for AOT blocks. A live block is compiled for one page and
+ * addresses its IR entries and guest PCs from the page base (X_PAGE, X_VA). An AOT block may be
+ * bound at another index than the one it was recorded at (a package update moved the code), so it
+ * addresses them from its entry instead: every AOT entry goes through the dispatcher, which sets
+ * X_IR to the entry's IR, and the block does not write X_IR before it leaves. */
+static_assert(IR_SIZE == 32, "jit_pc_rel derives the entry PC from X_IR with a shift of 3");
+
+/* rd = IR entry of guest instruction `index` of the block's page */
+static void jit_ir_at(jit_t *j, uint32_t rd, uint32_t index) {
+    if (j->aot) {
+        jit_add_imm(j, rd, X_IR, ((int64_t)index - (int64_t)j->start) * IR_SIZE);
+    } else {
+        jit_add_imm(j, rd, X_PAGE, (int64_t)index * IR_SIZE);
+    }
+}
+
+/* rd = guest address at byte offset `rel` from the start of the block's page, for an offset that
+ * moves with the code (PC-relative targets, return addresses) */
+static void jit_pc_rel(jit_t *j, uint32_t rd, int64_t rel) {
+    if (j->aot) {
+        jit_emit(j, A_SUBR(rd, X_IR, X_PAGE));
+        jit_emit(j, A_ADDR_LSR(rd, X_VA, rd, 3));
+        jit_add_imm(j, rd, rd, rel - (int64_t)j->start * 4);
+    } else {
+        jit_add_imm(j, rd, X_VA, rel);
     }
 }
 
@@ -777,11 +810,11 @@ static void jit_restore(jit_t *j) {
 
 static void jit_helper_call(jit_t *j) {
     jit_emit(j, A_MOV(0, X_CPU));
-    jit_add_imm(j, 1, X_PAGE, (int64_t)j->k * IR_SIZE);
+    jit_ir_at(j, 1, j->k);
     jit_emit(j, A_MOV(2, X_TLB_R));
     jit_emit(j, A_MOV(3, X_TLB_W));
     jit_interp(j, FAST_jit_helper, true);
-    jit_add_imm(j, X_ADDR, X_PAGE, (int64_t)(j->k + 1U) * IR_SIZE);
+    jit_ir_at(j, X_ADDR, j->k + 1U);
     jit_emit(j, A_EOR(X_ADDR, X_ADDR, 0));
     jit_to_stub(j, A_CBZ(X_ADDR, true, true, 0), jit_stub(j, JIT_STUB_RETURN, 0));
 }
@@ -800,7 +833,7 @@ static void jit_exit_insn(jit_t *j, uint32_t index) {
         jit_jump(j, j->rx, false);
         return;
     }
-    if (index < IR_PAGE_INSNS) {
+    if (index < IR_PAGE_INSNS && !j->aot) {
         uint32_t offset = __atomic_load_n(&j->pg->insns[index].fast_offset, __ATOMIC_RELAXED);
         if (offset >= j->seg_lo && offset < j->seg_hi) {
             jit_jump(j, cpu_fast_base() + offset, false);
@@ -811,7 +844,7 @@ static void jit_exit_insn(jit_t *j, uint32_t index) {
         }
         jit_emit(j, A_NOP);
     }
-    jit_add_imm(j, X_IR, X_PAGE, (int64_t)index * IR_SIZE);
+    jit_ir_at(j, X_IR, index);
     jit_dispatch(j);
 }
 
@@ -845,7 +878,7 @@ static void jit_loop_back(jit_t *j, const jit_regs_t *regs) {
     jit_patch(j, zero, j->n);
     jit_patch(j, negative, j->n);
     jit_flush(j, head);
-    jit_add_imm(j, X_IR, X_PAGE, (int64_t)j->start * IR_SIZE);
+    jit_ir_at(j, X_IR, j->start);
     jit_interp(j, FAST_poll, false);
 }
 
@@ -895,6 +928,8 @@ static void jit_sib_link(jit_t *j, uint32_t pos, int64_t rel) {
 static void jit_goto(jit_t *j, int64_t rel, const jit_regs_t *regs) {
     if (rel >= 0 && rel < VMM_PAGE_SIZE) {
         uint32_t index = (uint32_t)rel >> 2;
+        j->inpage_lo = rel < j->inpage_lo ? (int32_t)rel : j->inpage_lo;
+        j->inpage_hi = rel > j->inpage_hi ? (int32_t)rel : j->inpage_hi;
         if (index == j->start) {
             j->self_loop = true;
             if (j->loop) {
@@ -912,19 +947,20 @@ static void jit_goto(jit_t *j, int64_t rel, const jit_regs_t *regs) {
         jit_exit_insn(j, index);
         jit_patch(j, zero, j->n);
         jit_patch(j, negative, j->n);
-        jit_add_imm(j, X_IR, X_PAGE, (int64_t)index * IR_SIZE);
+        jit_ir_at(j, X_IR, index);
         jit_interp(j, FAST_poll, false);
         return;
     }
     jit_flush(j, regs);
-    if ((j->pg->traps & CPU_TRAP_GRANULE_16K) != 0) {
+    /* The sibling link depends on the page's position in its 16K page; AOT code does not. */
+    if ((j->pg->traps & CPU_TRAP_GRANULE_16K) != 0 && !j->aot) {
         int64_t quarter_pos = (int64_t)(j->pg->pa_page & 0x3000U) + rel;
         if (quarter_pos >= 0 && quarter_pos < 0x4000) {
             jit_sib_link(j, (uint32_t)quarter_pos, rel);
             return;
         }
     }
-    jit_add_imm(j, X_TARGET, X_VA, rel);
+    jit_pc_rel(j, X_TARGET, rel);
     jit_interp(j, FAST_cross_probe, true);
     jit_dispatch(j);
 }
@@ -933,8 +969,8 @@ static void jit_push_return(jit_t *j) {
     jit_emit(j, A_LDRX(X_LR, X_CPU, CPU_ICACHE));
     jit_emit(j, A_ANDWI(X_ADDR, X_RAS, RAS_MASK));
     jit_emit(j, A_ADDR(X_ADDR, X_LR, X_ADDR, 5));
-    jit_add_imm(j, X_TMP, X_VA, (int64_t)(j->k + 1U) * 4);
-    jit_add_imm(j, X_TMP1, X_PAGE, (int64_t)(j->k + 1U) * IR_SIZE);
+    jit_pc_rel(j, X_TMP, (int64_t)(j->k + 1U) * 4);
+    jit_ir_at(j, X_TMP1, j->k + 1U);
     jit_emit(j, A_STPX(X_TMP, X_TMP1, X_ADDR, IC_RAS));
     jit_emit(j, A_LDRX(X_TMP2, X_CPU, CPU_RAS_EPOCH));
     jit_emit(j, A_LDRX(X_TMP, X_LR, IC_CUR_GEN));
@@ -1515,8 +1551,13 @@ static void jit_adr(jit_t *j, uint32_t word) {
         return;
     }
     int64_t imm = cpu_sext((((word >> 5) & 0x7FFFFULL) << 2) | ((word >> 29) & 3ULL), 21);
-    int64_t rel = (word >> 31) ? (int64_t)((uint64_t)imm << 12) : (int64_t)j->k * 4 + imm;
-    jit_add_imm(j, jit_reg(j, rd, false, false), X_VA, rel);
+    uint32_t reg = jit_reg(j, rd, false, false);
+    if (word >> 31) {
+        /* ADRP: relative to the 4K page, which every position of the block shares */
+        jit_add_imm(j, reg, X_VA, (int64_t)((uint64_t)imm << 12));
+    } else {
+        jit_pc_rel(j, reg, (int64_t)j->k * 4 + imm);
+    }
     jit_dirty(j, rd, false);
 }
 
@@ -1537,7 +1578,7 @@ static void jit_branch_reg(jit_t *j, uint32_t word, jit_kind_t kind) {
     jit_flush(j, &j->regs);
     jit_read_into(j, X_TARGET, rn);
     if (kind == JIT_BLR) {
-        jit_add_imm(j, X_TMP2, X_VA, (int64_t)(j->k + 1U) * 4);
+        jit_pc_rel(j, X_TMP2, (int64_t)(j->k + 1U) * 4);
         jit_emit(j, A_STRX(X_TMP2, X_CPU, 30 * 8));
         jit_push_return(j);
     }
@@ -1664,7 +1705,7 @@ static void jit_literal(jit_t *j, uint32_t word) {
     if (vector) {
         jit_fp(j, 1);
     }
-    jit_add_imm(j, X_ADDR, X_VA, (int64_t)j->k * 4 + cpu_sext((word >> 5) & 0x7FFFFU, 19) * 4);
+    jit_pc_rel(j, X_ADDR, (int64_t)j->k * 4 + cpu_sext((word >> 5) & 0x7FFFFU, 19) * 4);
     jit_tlb(j, X_TLB_R, bytes[vector][opc], bytes[vector][opc], false);
     jit_emit(j, (vector ? simd[opc] : gpr[opc]) | (X_ADDR << 5) | data);
     if (vector) {
@@ -2318,7 +2359,7 @@ static bool jit_insn(jit_t *j, uint32_t word, const ir_insn_t *ir, bool *ended) 
         break;
     case JIT_BL: {
         uint32_t lr = jit_reg(j, 30, false, false);
-        jit_add_imm(j, lr, X_VA, (int64_t)(j->k + 1U) * 4);
+        jit_pc_rel(j, lr, (int64_t)(j->k + 1U) * 4);
         jit_dirty(j, 30, false);
         jit_push_return(j);
         jit_goto(j, jit_branch_target(j, word, dec), &j->regs);
@@ -2435,7 +2476,7 @@ static void jit_emit_stub(jit_t *j, const jit_stub_t *stub) {
     switch (stub->kind) {
     case JIT_STUB_COLD:
         jit_flush(j, &stub->regs);
-        jit_add_imm(j, X_IR, X_PAGE, (int64_t)stub->insn * IR_SIZE);
+        jit_ir_at(j, X_IR, stub->insn);
         jit_interp(j, FAST_cold, false);
         break;
     case JIT_STUB_GOTO:
@@ -2494,6 +2535,8 @@ static uint32_t jit_pass(jit_t *j) {
     j->overflow = false;
     j->fp = 0;
     j->clock = 0;
+    j->inpage_lo = VMM_PAGE_SIZE;
+    j->inpage_hi = -1;
     memset(j->stamp, 0, sizeof(j->stamp));
     jit_regs_clear(&j->regs);
     if (j->loop) {
@@ -2516,6 +2559,7 @@ static uint32_t jit_pass(jit_t *j) {
     if (k == j->start) {
         return 0;
     }
+    j->end = k;
     if (!ended) {
         j->k = k - 1U;
         jit_flush(j, &j->regs);

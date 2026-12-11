@@ -26,8 +26,9 @@ int main(int argc, char **argv) {
     }
     printf("pages recorded %llu, blocks recorded %llu\n", (unsigned long long)stats.pages_recorded,
            (unsigned long long)stats.blocks_recorded);
-    printf("pages emitted %llu, blocks emitted %llu, blocks skipped %llu, code %.2f MiB\n",
+    printf("pages emitted %llu, blocks emitted %llu, blocks skipped %llu, code %.2f MiB, family entries %llu\n",
            (unsigned long long)stats.pages_emitted, (unsigned long long)stats.blocks_emitted,
-           (unsigned long long)stats.blocks_skipped, (double)stats.code_bytes / (1024.0 * 1024.0));
+           (unsigned long long)stats.blocks_skipped, (double)stats.code_bytes / (1024.0 * 1024.0),
+           (unsigned long long)stats.family_blocks);
     return 0;
 }

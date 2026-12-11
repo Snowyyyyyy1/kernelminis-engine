@@ -128,6 +128,8 @@ void swipterm_aot_set_enabled(bool enabled);
 int swipterm_aot_table_state(void);
 void swipterm_aot_get_stats(uint64_t *table_pages, uint64_t *table_blocks, uint64_t *decoded_pages,
                             uint64_t *bound_pages, uint64_t *bound_blocks, uint64_t *jit_blocks);
+/* Pages with no exact match in the table that bound blocks by content (family match), and those blocks. */
+void swipterm_aot_get_family_stats(uint64_t *pages, uint64_t *blocks);
 
 typedef struct swipterm_aot_gen_stats {
     uint64_t pages_recorded;
@@ -136,6 +138,7 @@ typedef struct swipterm_aot_gen_stats {
     uint64_t blocks_emitted;
     uint64_t blocks_skipped;
     uint64_t code_bytes;
+    uint64_t family_blocks;
 } swipterm_aot_gen_stats_t;
 
 /* Offline: turn recorded JIT pages and blocks into assembler inputs for cpu_fast_arm64.S. */

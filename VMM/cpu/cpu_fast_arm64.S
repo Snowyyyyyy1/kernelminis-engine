@@ -2408,6 +2408,20 @@ _cpu_aot_page_count:
 .private_extern _cpu_aot_block_count
 _cpu_aot_block_count:
 .long 0
+.p2align 3
+.globl _cpu_aot_family
+.private_extern _cpu_aot_family
+_cpu_aot_family:
+.quad 0,0,0,0
+.p2align 2
+.globl _cpu_aot_family_count
+.private_extern _cpu_aot_family_count
+_cpu_aot_family_count:
+.long 0
+.globl _cpu_aot_family_bits
+.private_extern _cpu_aot_family_bits
+_cpu_aot_family_bits:
+.quad 0
 #endif
 
 /* The emitter ABI the table was made with (aot_abi() in cpu_aot.inc). Missing: 0, which a build

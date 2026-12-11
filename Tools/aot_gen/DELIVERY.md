@@ -13,14 +13,15 @@ the packages below), macOS, JIT on, `SWIPTERM_JIT_HEAT=255`, features pinned to 
 | tools | git 2.47.3, curl 8.14.1, openssh-client 9.9_p2-r1, ripgrep 14.1.1, github-cli 2.63.0, bzip2 1.0.8 |
 | kernel | Linux 6.12.120-swipterm |
 
-Recorded 7,268 pages / 191,630 blocks; 6,962 pages / 183,142 blocks emitted (99.98 MiB, the limit).
+Recorded and emitted 7,268 pages / 191,630 blocks (98.86 MiB of code, `AOT_CODE_VERSION` 2, position
+independent), with 156,608 family entries.
 
 ## Coverage (macOS, `cases.json`, 50 cases of OpenMinis' AOJIT suite)
 
 | group | JIT-compiled blocks, AOT off | AOT on | hot blocks covered |
 |---|---|---|---|
-| holdout (not in any recording) | 44,637 | 4,805 | 89% |
-| trained | 102,494 | 7,215 | 93% |
+| holdout (not in any recording) | 44,637 | 2,633 | 94% |
+| trained | 102,494 | 2,319 | 98% |
 
 (JIT, heat 255.) The same runs at heat 32 give 78% and 70%: the table leaves out blocks that ran
 fewer than 255 times, on purpose.
@@ -30,12 +31,25 @@ fewer than 255 times, on purpose.
 | group | AOT off | AOT on |
 |---|---|---|
 | holdout | 13 s | 5 s |
-| trained | 229 s | 77 s |
+| trained | 229 s | 74 s |
+
+## Other package versions (family match)
+
+`root-full` after `apk upgrade` (musl 1.2.5-r8 → r12, busybox 1.37.0-r8 → r15, zlib 1.3.1-r2 → 1.4-r0),
+no JIT, same table:
+
+| group | AOT off | exact match only (`SWIPTERM_AOT_FAMILY=0`) | exact + family |
+|---|---|---|---|
+| holdout | 13 s | 6 s | 5 s |
+| trained | not measured | 160 s | 100 s |
+
+In the trained run the family match bound 40,521 blocks on 3,241 pages that had no exact match. Case
+exit codes are identical across all runs; `shell.selfmod`, `ssh.cmd_x8` and `ssh.scp_10m` fail in every
+run, AOT off included (the cases mode starts no sshd).
 
 ## Not covered
 
-* Other versions of the packages above: a page whose content changed loses its blocks. OpenMinis'
-  AOJIT matches blocks by content across versions; SwiptermKit blocks embed the page index, so only
-  unchanged pages match.
+* Other versions of the packages above: blocks whose own words changed, or whose in-page branch
+  targets would leave the page at the new position, are not bound.
 * Packages outside this list.
 * Real iPhone: not measured. The feature pin is meant to make kernel and library pages identical to the Mac's.

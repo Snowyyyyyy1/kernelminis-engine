@@ -1,7 +1,7 @@
 /**
- * [INPUT]: depends on LinuxRuntime, LinuxProcess, LinuxRootImage, and LinuxSignal from SwiptermKit/SwiptermKernel.
+ * [INPUT]: depends on LinuxRuntime, LinuxProcess, LinuxRootImage, LinuxRootImageBuilder, and LinuxSignal from SwiptermKit/SwiptermKernel.
  * [OUTPUT]: provides HarnessRunner, CapturedExecution, and HarnessError.
- * [POS]: integration layer that boots the guest, runs file-captured commands, verifies virtiofs, and shuts the runtime down.
+ * [POS]: integration layer that builds root images from tar layers, boots the guest, runs file-captured commands, verifies virtiofs, and shuts the runtime down.
  * [PROTOCOL]: Update this header on change, then check CLAUDE.md
  */
 import Foundation
@@ -159,6 +159,21 @@ struct HarnessRunner {
         }
     }
 
+    func makeRoot(root: URL, layers: [URL]) async throws -> Int32 {
+        guard !FileManager.default.fileExists(atPath: root.path) else {
+            throw HarnessError.testFailed("make-root: \(root.path) already exists")
+        }
+        let builder = try LinuxRootImageBuilder(root: root)
+        let sized = try layers.map { url in
+            let size = try url.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0
+            return LinuxRootLayer(url: url, size: Int64(size))
+        }
+        try await builder.addLayers(sized) { _ in }
+        try await builder.finish()
+        print("make-root: wrote \(root.path) from \(layers.count) layer(s)")
+        return 0
+    }
+
     func execFile(root: URL, shellCommand: String) async throws -> Int32 {
         try validateRoot(root)
         print("root: \(root.path)")
@@ -226,7 +241,7 @@ struct HarnessRunner {
             print("runtime ready: \(formatSeconds(Date().timeIntervalSince(bootStarted)))s")
             let result = try await operation(runtime)
             let aot = LinuxRuntime.aotStatistics
-            print("aot: enabled=\(LinuxRuntime.isAOTEnabled) table=\(aot.tablePages)p/\(aot.tableBlocks)b decoded=\(aot.decodedPages)p bound=\(aot.boundPages)p/\(aot.boundBlocks)b jitcompiled=\(aot.jitBlocks)b")
+            print("aot: enabled=\(LinuxRuntime.isAOTEnabled) table=\(aot.tablePages)p/\(aot.tableBlocks)b decoded=\(aot.decodedPages)p bound=\(aot.boundPages)p/\(aot.boundBlocks)b jitcompiled=\(aot.jitBlocks)b family=\(aot.familyPages)p/\(aot.familyBlocks)b")
             runtime.shutdown()
             print("runtime shutdown: complete")
             return result

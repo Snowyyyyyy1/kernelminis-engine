@@ -18,7 +18,8 @@ no such grant. `aot_gen` runs the same emitter offline and links its output into
 (`deps/ish/benchmark/aojit/guest`: musl, busybox, zlib, python, TLS, sqlite, Pillow, numpy/pandas/
 matplotlib, python extensions, rg, gh, ssh/scp, node and MCP servers). The suite is read from the
 OpenMinis tree (`OPENMINIS_AOJIT_GUEST`), not copied here. It needs a root image clone with the
-packages of that tree's `images.json` installed (see DELIVERY.md for the exact set).
+packages of that tree's `images.json` installed; `make_record_root.sh <root> <minirootfs.tar.gz>
+<images.json>` builds one (`minis-harness make-root`, then apk, pip and npm in the guest).
 `workloads/` also holds three small scripts of the first corpus; they use the same record file.
 
 Record with `SWIPTERM_JIT_HEAT=255` (the default of `record_suite.sh` in train mode): only blocks
@@ -45,23 +46,38 @@ give the wall time a phone without a debugger sees. Results: DELIVERY.md.
 
 ## Matching
 
-A block is keyed by `(page content hash, el, world, traps, quarter, index)`. The hash is FNV-1a
-over the 1024 instruction words of the 4 KiB page. A page that changes content, for example after
-a package upgrade, loses its blocks and runs on the interpreter; unchanged pages keep theirs.
-`quarter` is bits 12-13 of the physical address. With a 16 KiB guest granule the emitter links a
-page to its siblings inside the same 16 KiB frame, so the code depends on that position.
+Exact match first. A page is keyed by `(page content hash, el, world, traps)`. The hash is FNV-1a
+over the 1024 instruction words of the 4 KiB page. A hit binds every block recorded on that page.
+
+Family match second, for a page with no exact hit (for example the same library after a package
+upgrade, where code moved inside the page or a neighbour changed). Each block is also listed by
+content: the hash of its first 4 words (the head), the hash of all its words (the body), its traps,
+el/world and how far it may move. The runtime scans the page: a 2^20-bit filter on the head rejects
+almost every index, a binary search finds the candidates, and the body hash confirms the block
+before it is bound at the new index. `SWIPTERM_AOT_FAMILY=0` turns the family match off.
 
 ## What is baked into a block
 
-Nothing but instruction words and branches. Guest addresses come from `X_VA` at run time. Every
-branch out of the block is a relocation: to an interpreter handler (`Lcpu_fast_base+offset`), to a
-C helper (`vmm_timer_ticks`, `vmm_vcpu_wfe_notify_write`, `cpu_fp_enter_guest_slow`), or to a
-sibling block of the same page. Counter reads (`cntvct`) take the portable `vmm_timer_ticks` path
-because the native-timer shortcut depends on the host.
+Nothing that depends on where the page sits. Every AOT entry comes from the dispatcher, so `X_IR`
+holds the entry's IR slot: IR addresses are `X_IR + (index - start) * 32`, and guest PCs are
+derived from `X_IR - X_PAGE` and `X_VA`. ADRP stays relative to `X_VA` (same 4 KiB page). A block
+may move inside its page as long as its in-page branch targets stay inside the page; the generator
+records that range. Every branch out of the block is a relocation to an interpreter handler
+(`Lcpu_fast_base+offset`) or a C helper (`vmm_timer_ticks`, `vmm_vcpu_wfe_notify_write`,
+`cpu_fp_enter_guest_slow`). Counter reads (`cntvct`) take the portable `vmm_timer_ticks` path because
+the native-timer shortcut depends on the host.
+
+## CI
+
+`.github/workflows/release.yml` records the corpus on a macOS arm64 runner for each binary release:
+`make_record_root.sh` builds the recording root from the pinned Alpine minirootfs and the packages of
+the pinned `images.json` (`record.env`), `record_suite.sh` records, `apply.sh` generates, and the
+library is rebuilt. The holdout cases then run without a JIT as a check. `Tools/aot_gen` and
+`Tools/minis-harness` are inputs of the binary tag, so changing them makes a new binary release.
 
 ## Limits
 
 * The blocks and the interpreter share one section; branches reach +-128 MiB, so the generator stops
   at 100 MiB of code.
-* AOT blocks are not chained to blocks on other pages and not re-linked at run time.
+* AOT blocks are not chained to each other; each exit returns to the dispatcher.
 * `swipterm_aot_set_enabled(false)` or `SWIPTERM_AOT=0` affects pages decoded afterwards.
